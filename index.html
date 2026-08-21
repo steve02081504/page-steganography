@@ -114,7 +114,8 @@
 			background: #eff6ff;
 		}
 
-		.drop img {
+		.drop img,
+		.drop canvas {
 			max-width: 100%;
 			max-height: 240px;
 			border-radius: 8px;
@@ -175,18 +176,17 @@
 	<div class="wrap">
 		<section class="panel">
 			<h2>加码（水印写入当前页面）</h2>
-			<p class="hint">导入 <code>watermark/index.mjs</code> 已自动在页面挂载一层半透明、不拦截点击的遮罩。修改下方文字会实时把水印内容以 LSB 方式隐写入遮罩像素中。</p>
+			<p class="hint">导入 <code>watermark/index.mjs</code> 已自动在页面挂载一层遮罩。修改下方文字会实时把水印内容写入遮罩像素中。</p>
 			<textarea id="input" placeholder="在此输入水印文字，内容会实时应用到当前页面遮罩…"></textarea>
 			<div class="row">
 				<button id="clear">删除水印</button>
 				<button id="toggle" class="secondary">隐藏遮罩</button>
 			</div>
-			<div class="label" id="status"></div>
 		</section>
 
 		<section class="panel">
 			<h2>解码（从截图 / 图片中提取水印文字）</h2>
-			<p class="hint">粘贴、拖入或选择图片（屏幕截图即可）。水印以半透明方式铺满整个文档，页面内容清晰可见且截图后仍可恢复；可多次尝试粘贴。</p>
+			<p class="hint">粘贴、拖入或选择图片（屏幕截图即可）。水印铺满整个文档，截图后仍可恢复。</p>
 			<label class="drop" id="drop">
 				<input type="file" id="fileInput" accept="image/*">
 				<div class="inner">
@@ -196,33 +196,39 @@
 			</label>
 			<div class="label">解码结果：</div>
 			<div class="result empty" id="result">（尚未解码）</div>
+			<div class="row">
+				<button id="maskToggle" class="secondary" disabled>显示修改部位</button>
+				<p class="hint">半透明红色区域 = 该处水印被破坏，很可能被 P 过。</p>
+			</div>
 		</section>
 	</div>
 
 	<script type="module">
-		import { decodeWatermark } from './watermark/decode.mjs'
+		import { decodeWatermark, decodeWatermarkDetail } from './watermark/decode.mjs'
 		import { getWatermark, setWatermark } from './watermark/index.mjs'
 
-		window.__watermarkTest = { decodeWatermark, getWatermark, setWatermark }
+		window.watermark = { decodeWatermark, decodeWatermarkDetail, getWatermark, setWatermark } // 方便在控制台调试
 
 		const input = document.getElementById('input')
-		const status = document.getElementById('status')
 		const clearBtn = document.getElementById('clear')
 		const toggleBtn = document.getElementById('toggle')
 		const drop = document.getElementById('drop')
 		const preview = document.getElementById('preview')
 		const result = document.getElementById('result')
 		const fileInput = document.getElementById('fileInput')
+		const maskToggle = document.getElementById('maskToggle')
+
+		let currentImg = null
+		let currentDetail = null
+		let maskVisible = false
 
 		input.addEventListener('input', () => {
 			setWatermark(input.value)
-			status.textContent = `当前水印：${getWatermark() || '（空）'}`
 		})
 
 		clearBtn.addEventListener('click', () => {
 			input.value = ''
 			setWatermark('')
-			status.textContent = '水印已删除'
 		})
 
 		toggleBtn.addEventListener('click', () => {
@@ -253,6 +259,74 @@
 			result.classList.toggle('empty', !msg)
 		}
 
+		// 显示用的置信度→透明度映射：线性会让低置信度的完好/噪声像素也带粉色（整图泛红）。
+		// 用「膝点 + 幂曲线」把低置信度压向透明（接近原图/白色），只有置信度足够高才明显变红。
+		const RED_KNEE = 0.4 // 置信度低于此值 → 完全透明
+		const RED_GAMMA = 2.5 // 超过膝点后上升速率（越大越只在极高分时显红）
+
+		/**
+		 * 把损坏置信度（0..1）映射为显示透明度。
+		 * @param {number} c - 置信度
+		 * @returns {number} 透明度 0..1
+		 */
+		function confToAlpha(c) {
+			let a = (c - RED_KNEE) / (1 - RED_KNEE)
+			if (a <= 0) return 0
+			a = Math.pow(a, RED_GAMMA)
+			return Math.min(1, a)
+		}
+
+		/**
+		 * 重建带红色高亮的预览画布：完好像素保留原样；被修改的像素按损坏置信度染红，
+		 * 低置信度接近透明（接近白色），高置信度接近实红。
+		 * @param {HTMLImageElement} img - 原始图片
+		 * @param {{width:number,height:number,mask:Float32Array}} detail - 解码细节
+		 * @returns {HTMLCanvasElement} 高亮画布
+		 */
+		function buildHighlight(img, detail) {
+			const canvas = document.createElement('canvas')
+			canvas.width = detail.width
+			canvas.height = detail.height
+			const ctx = canvas.getContext('2d', { willReadFrequently: true })
+			ctx.drawImage(img, 0, 0, detail.width, detail.height)
+			const id = ctx.getImageData(0, 0, detail.width, detail.height)
+			const d = id.data
+			for (let p = 0; p < detail.width * detail.height; p++) {
+				const a = confToAlpha(detail.mask[p])
+				if (a <= 0) continue
+				const o = p * 4
+				d[o] = 255
+				d[o + 1] = 0
+				d[o + 2] = 0
+				d[o + 3] = Math.round(a * 255)
+			}
+			ctx.putImageData(id, 0, 0)
+			return canvas
+		}
+
+		/**
+		 * 根据当前状态刷新预览与按钮。
+		 * @returns {void} 无返回值
+		 */
+		function updatePreview() {
+			preview.textContent = ''
+			if (!currentImg) return
+			if (maskVisible && currentDetail && currentDetail.mask)
+				preview.appendChild(buildHighlight(currentImg, currentDetail))
+			else
+				preview.appendChild(currentImg)
+		}
+
+		/**
+		 * 刷新修改部位按钮的可用态与文案。
+		 * @returns {void} 无返回值
+		 */
+		function updateMaskUI() {
+			const has = !!(currentDetail && currentDetail.mask)
+			maskToggle.disabled = !has
+			maskToggle.textContent = has && maskVisible ? '隐藏修改部位' : '显示修改部位'
+		}
+
 		/**
 		 * 处理图片文件并解码。
 		 * @param {File} file - 图片文件
@@ -261,6 +335,9 @@
 		async function handleFile(file) {
 			if (!file || !file.type.startsWith('image/')) return
 			showStatus('正在解码…')
+			currentDetail = null
+			maskVisible = false
+			updateMaskUI()
 			try {
 				const url = URL.createObjectURL(file)
 				const img = document.createElement('img')
@@ -273,17 +350,27 @@
 				 * @returns {void} 无返回值
 				 */
 				img.onload = () => {
-					preview.textContent = ''
-					preview.appendChild(img)
+					currentImg = img
+					updatePreview()
 				}
 				img.src = url
-				const text = await decodeWatermark(file)
+				const detail = await decodeWatermarkDetail(file)
 				URL.revokeObjectURL(url)
-				showDecoded(text)
+				currentDetail = detail
+				updatePreview()
+				updateMaskUI()
+				showDecoded(detail.text)
 			} catch {
 				showDecoded('')
 			}
 		}
+
+		maskToggle.addEventListener('click', () => {
+			if (!currentDetail || !currentDetail.mask) return
+			maskVisible = !maskVisible
+			updatePreview()
+			updateMaskUI()
+		})
 
 		fileInput.addEventListener('change', () => {
 			const file = fileInput.files && fileInput.files[0]
@@ -322,8 +409,6 @@
 			}
 			if (handled) e.preventDefault()
 		})
-
-		status.textContent = '模块已加载，遮罩已挂载'
 	</script>
 </body>
 

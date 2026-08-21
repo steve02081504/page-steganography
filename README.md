@@ -1,6 +1,6 @@
 # 页面隐形水印 · page-steganography
 
-> 把水印文字隐写入页面，再从任意 PNG 截图中解出。
+> 有人截图了！
 
 感谢某里、某为、l\*nux.\*o 等提供灵感 · 用 [fount](https://steve02081504.github.io/fount) vibe 而来，谢谢龙胆的陪伴。
 
@@ -72,6 +72,22 @@ cv.style.display = cv.style.display === 'none' ? '' : 'none'
 </script>
 ```
 
+### 检测被 P 过的部位
+
+水印铺满整页、每个像素都带一个可预测的符号。如果截图里某块区域被人用 PS 改过，那处的水印就被破坏、符号对不上。用 `decodeWatermarkDetail()` 可同时得到文字和一份"损坏掩码"：
+
+```js
+import { decodeWatermarkDetail } from 'https://cdn.jsdelivr.net/gh/steve02081504/page-steganography/watermark/decode.mjs'
+
+const { text, width, height, data, mask } = await decodeWatermarkDetail(file)
+//  text   : 解出的水印文字（失败为 ''）
+//  data   : 原图原始像素（Uint8ClampedArray，RGBA，长 = width*height*4）
+//  mask   : 损坏置信度掩码（Float32Array，长 = width*height，小数。），0 = 完好，1 = 明显被篡改；未检出水印时为 null
+```
+
+在线 Demo 里拖入截图后，点 **「显示修改部位」**，被 P 过的中性区域会按置信度染红，再点一下恢复原图。
+为免低置信度的完好/噪声像素把整图染粉，建议显示透明度用膝点 + 幂曲线映射。
+
 ---
 
 ## Q&A
@@ -93,3 +109,8 @@ cv.style.display = cv.style.display === 'none' ? '' : 'none'
 ### 我有个想法……
 
 欢迎PR/issue！
+
+## 猜你喜欢
+
+- [animate any SVG you want](https://github.com/steve02081504/animate-SVG)
+- [用任意数字A论证数字B](https://github.com/steve02081504/Number-Alchemist)

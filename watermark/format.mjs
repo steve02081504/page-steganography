@@ -55,7 +55,7 @@ export const packetPeriodPixels = (len) => Math.ceil(packetPeriodBits(len) / 3)
  * @param {number} nbits - 需要掩码位数
  * @returns {Uint8Array} 白化掩码
  */
-function buildWhitenMask(nbits) {
+export function buildWhitenMask(nbits) {
 	const mask = new Uint8Array(nbits)
 	// 基于 bitIndex 的确定性哈希：SplitMix32 变体，种子固定，保证同一 nbits 下可复现
 	// 种子经离线优选 (0x4ed523e1) 使短周期 P=30/38/46 等按 mod3 分通道时仍接近 50/50
@@ -70,8 +70,3 @@ function buildWhitenMask(nbits) {
 	}
 	return mask
 }
-
-/**
- *
- */
-export { buildWhitenMask }

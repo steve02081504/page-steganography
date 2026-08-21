@@ -1,7 +1,7 @@
 {
 	"name": "page-steganography",
-	"version": "0.0.0",
-	"description": "页面隐形水印工具：把文本隐写入页面顶层遮罩（近中性灰三通道显微扰动），从任意 PNG 截图中鲁棒解码 / Invisibly embed text into a topmost overlay and decode it from any PNG screenshot",
+	"version": "0.0.1",
+	"description": "页面隐形水印工具：把文本隐写入页面顶层遮罩，从任意截图中鲁棒解码 / Invisibly embed text into a topmost overlay and decode it from any screenshot",
 	"repository": {
 		"type": "git",
 		"url": "git+https://github.com/steve02081504/page-steganography.git"
@@ -10,7 +10,7 @@
 	"bugs": {
 		"url": "https://github.com/steve02081504/page-steganography/issues"
 	},
-	"main": "index.js",
+	"main": "./watermark/index.mjs",
 	"scripts": {
 		"test": "node --test"
 	},

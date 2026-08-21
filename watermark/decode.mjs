@@ -137,19 +137,26 @@ function findPeriodRowwise(sig, width, height, valid) {
 		if (P > maxP) break
 		if (!seen.has(P)) { seen.add(P); candidates.push(P) }
 	}
-	// 优化：减少行数、按宽度采样、缓存分数避免二次计算（原实现对每个候选算两次）
+	// 优化：减少行数、按宽度采样、缓存分数避免二次计算（原实现对每个候选算两次）。
+	// 行采样必须铺满整个高度而非只取顶部：截图可能带顶部浏览器栏/边框，顶部若干行无有效像素。
 	const rows = Math.min(height, 16)
+	const yStep = Math.max(1, Math.floor(height / rows))
 	const xStep = width > 1200 ? 2 : 1
 	/**
 	 * 计算周期候选分数。
 	 * @param {number} P - 候选周期
 	 * @returns {number} 匹配分数
 	 */
-	const scoreFor = (P) => {
-		let matches = 0, pairs = 0
+	const MIN_PAIRS = Math.max(100, (width >> 3) * 3) // 最少有效通道对数，排除 P 接近 width 的少量样本谐波
+	const scores = new Float64Array(candidates.length)
+	const supports = new Int32Array(candidates.length)
+	let best = 0, bestScore = -1
+	for (let idx = 0; idx < candidates.length; idx++) {
+		const P = candidates[idx]
 		const limit = width - P
-		if (limit < 10) return -1 // 样本过少（P 接近 width 时谐波易得虚假满分），直接排除
-		for (let y = 0; y < rows; y++) {
+		if (limit < 10) continue // 样本过少（P 接近 width 时谐波易得虚假满分），直接排除
+		let matches = 0, pairs = 0
+		for (let y = 0; y < height; y += yStep) {
 			const row = y * width
 			for (let x = 0; x < limit; x += xStep) {
 				const i = row + x, j = row + x + P
@@ -162,20 +169,16 @@ function findPeriodRowwise(sig, width, height, valid) {
 				pairs += 3
 			}
 		}
-		return pairs ? matches / pairs : -1
+		if (pairs < MIN_PAIRS) continue // 支撑样本不足，不作为最佳周期
+		scores[idx] = matches / pairs
+		supports[idx] = pairs
+		if (scores[idx] > bestScore) { bestScore = scores[idx]; best = candidates[idx] }
 	}
-	const scores = new Float64Array(candidates.length)
-	let best = 0, bestScore = -1
-	for (let idx = 0; idx < candidates.length; idx++) {
-		const P = candidates[idx]
-		const s = scoreFor(P)
-		scores[idx] = s
-		if (s > bestScore) { bestScore = s; best = P }
-	}
+	if (bestScore < 0) return 0
 	// 2P、3P 等谐波同样高分，取满足阈值的最小周期才是真实周期
 	const threshold = bestScore - 0.02
 	for (let idx = 0; idx < candidates.length; idx++)
-		if (scores[idx] >= threshold) return candidates[idx]
+		if (supports[idx] >= MIN_PAIRS && scores[idx] >= threshold) return candidates[idx]
 
 	return best
 }
@@ -194,62 +197,73 @@ function findPeriodRowwise(sig, width, height, valid) {
  * @returns {number} 行偏移
  */
 function findRowOffset(sig, width, height, P, valid) {
-	const rows = Math.min(height - 1, 4)
+	// 起始行要铺满整个高度，且按「有效像素密度」优先，确保能采到只占一小块的水印区域
+	// （浏览器可能只占整屏一小块，稀疏均匀采样会大量落在桌面噪声行上）。
+	const n = Math.min(height - 1, 32)
 	const score = new Float64Array(P)
 	const pair = new Float64Array(P)
 	const cnt0 = new Int32Array(P * 3)
 	const cnt1 = new Int32Array(P * 3)
-	const bVals = new Int8Array(P * 3)
-	for (let y = 0; y < rows; y++) {
+	const nxt0 = new Int32Array(P * 3)
+	const nxt1 = new Int32Array(P * 3)
+	// 先统计每行有效像素数，选有效像素最多的 n 行（去重、升序）
+	const density = new Int32Array(height)
+	if (valid) for (let i = 0; i < width * height; i++)
+		if (valid[i]) density[(i / width) | 0]++
+	const rows = []
+	const order = Array.from({ length: height }, (_, y) => y).sort((a, b) => density[b] - density[a])
+	for (let k = 0; k < order.length && rows.length < n; k++) {
+		const y = order[k]
+		if (density[y] === 0 || y + 1 >= height) continue
+		if (rows.length && y === rows[rows.length - 1]) continue
+		rows.push(y)
+	}
+	rows.sort((a, b) => a - b)
+	for (const y of rows) {
 		cnt0.fill(0)
 		cnt1.fill(0)
-		bVals.fill(-1)
-		// 统计行 y 按 residue 分组的 0/1 计数
+		nxt0.fill(0)
+		nxt1.fill(0)
+		// 统计行 y 与 y+1 各自按 residue 分组的 0/1 计数（全宽度，不假设水印从第 0 列开始）
 		for (let x = 0; x < width; x++) {
-			const i = y * width + x
-			if (!isValid(valid, i)) continue
 			const q = x % P
 			const base = q * 3
-			const a = i * 3
-			const s0 = sig[a], s1 = sig[a + 1], s2 = sig[a + 2]
-			if (s0 === 0) cnt0[base]++; else cnt1[base]++
-			if (s1 === 0) cnt0[base + 1]++; else cnt1[base + 1]++
-			if (s2 === 0) cnt0[base + 2]++; else cnt1[base + 2]++
+			const ia = y * width + x
+			if (isValid(valid, ia)) {
+				const sa = ia * 3, s0 = sig[sa], s1 = sig[sa + 1], s2 = sig[sa + 2]
+				if (s0 === 0) cnt0[base]++; else cnt1[base]++
+				if (s1 === 0) cnt0[base + 1]++; else cnt1[base + 1]++
+				if (s2 === 0) cnt0[base + 2]++; else cnt1[base + 2]++
+			}
+			const ib = (y + 1) * width + x
+			if (isValid(valid, ib)) {
+				const sb = ib * 3, s0 = sig[sb], s1 = sig[sb + 1], s2 = sig[sb + 2]
+				if (s0 === 0) nxt0[base]++; else nxt1[base]++
+				if (s1 === 0) nxt0[base + 1]++; else nxt1[base + 1]++
+				if (s2 === 0) nxt0[base + 2]++; else nxt1[base + 2]++
+			}
 		}
-		const rowNext = (y + 1) * width
-		for (let p = 0; p < P; p++) {
-			const j = rowNext + p
-			if (!isValid(valid, j)) continue
-			const b = j * 3
-			bVals[p * 3] = sig[b]
-			bVals[p * 3 + 1] = sig[b + 1]
-			bVals[p * 3 + 2] = sig[b + 2]
-		}
-		// 对每个 r 聚合：p = (q - r) mod P
+		// 对每个 r：行 y 的 residue q 应与行 y+1 的 residue (q-r)%P 同一位
 		for (let r = 0; r < P; r++) {
 			let s = 0, tot = 0
 			for (let q = 0; q < P; q++) {
 				let p = q - r
 				if (p < 0) p += P
-				if (bVals[p * 3] === -1) continue // B 像素无效，跳过
-				const base = q * 3
-				const n = cnt0[base] + cnt1[base] // 该 residue 的像素数（任一通道）
-				if (n === 0) continue
-				tot += n
-				const bv0 = bVals[p * 3], bv1 = bVals[p * 3 + 1], bv2 = bVals[p * 3 + 2]
-				s += bv0 === 0 ? cnt0[base] : cnt1[base]
-				s += bv1 === 0 ? cnt0[base + 1] : cnt1[base + 1]
-				s += bv2 === 0 ? cnt0[base + 2] : cnt1[base + 2]
+				const base = q * 3, pbase = p * 3
+				for (let c = 0; c < 3; c++) {
+					const na = cnt0[base + c] + cnt1[base + c]
+					const nb = nxt0[pbase + c] + nxt1[pbase + c]
+					if (na === 0 || nb === 0) continue
+					tot += na
+					const abit = cnt1[base + c] >= cnt0[base + c] ? 1 : 0
+					const bbit = nxt1[pbase + c] >= nxt0[pbase + c] ? 1 : 0
+					if (abit === bbit) s += na
+				}
 			}
 			score[r] += s
-			pair[r] += tot * 3 // tot 是像素数，s 是通道匹配数（3*像素），保持与原 pair 定义一致需 *3
-			// 修正：原 pair 按像素计（pair++ per pixel），score 按通道计（+0..3），而这里 tot 按像素计，s 按通道计
-			// 为保持比值 score/pair 与原实现一致（0..3），需 pair 按通道数计或 s/pair 同步。此处 tot*3 使 pair 为通道数，与 s 同量纲（0..1）
-			// 实际只需相对排序，*3 不影响 argmax，但为与原阈值逻辑一致，保留通道级计数
+			pair[r] += tot
 		}
-		// 上述 pair 累加已按通道数，匹配的 s/pair 范围 0..1（原为 0..3 除以 3），不影响 argmax
 	}
-	// 将通道级还原为与原实现一致的 0..1 范围比较即可（argmax 不变）
 	let best = 0, bestScore = -1
 	for (let r = 0; r < P; r++) {
 		const s = pair[r] ? score[r] / pair[r] : -1
@@ -258,84 +272,114 @@ function findRowOffset(sig, width, height, P, valid) {
 	return best
 }
 
-// 截图可能包含页面外的无关边框（如浏览器地址条、系统任务栏、或额外加的黑/白条）。
-// 这些边框在 PNG 中是近乎纯色的均匀条带（饱和度≈0、通道方差≈0），而水印像素经白化后
-// 为 ±(Δ×α) 的显微噪点（行/列方差≈9.6），两者可通过行/列是否“均匀”可靠分离。
-// 自动裁掉外围均匀边框后再解码，使带边框的截图仍能恢复。
+// 全自适应区域检测：不预切割，而是逐像素计算「局部周期一致性」。
+// 水印区域里的像素在空间上按周期 P 平铺、行间按偏移 r 联动，故每个水印像素与其
+// (y, x±P) 及 (y±1, x∓r) 邻居的三通道符号高度一致（≈1）；而桌面/浏览器 UI 等无关
+// 内容即使颜色是中性灰，其符号也是随机散布的（一致性≈0.5）。该信号是逐像素的，
+// 不随「水印只占整屏一小块」而稀释，从而能自动圈出水印区域、忽略其余部分。
+const AGREE_THRESH = 0.8 // 局部一致性阈值：需双侧 P 邻居均高度一致才视为水印像素
+const VARIATION_MIN = 3 // 局部变化阈值：水印像素相邻值相差 ±2Δ·α≈9.6，纯色区域≈0
+const REGION_MIN = 300 // 区域像素数下限：低于则回退到全图，避免误杀
+
 /**
- * 自动裁掉外围均匀边框。
- * @param {Uint8ClampedArray} px - 像素数据
- * @param {number} width - 原宽度
- * @param {number} height - 原高度
- * @returns {{px:Uint8ClampedArray,width:number,height:number} | null} 裁剪结果
+ * 比较两个像素的三通道符号匹配数。
+ * @param {Int8Array} sig - 符号序列
+ * @param {number} a - 像素索引
+ * @param {number} b - 像素索引
+ * @returns {number} 匹配通道数 0..3
  */
-function autoCrop(px, width, height) {
-	const THRESH = 6 // 均匀判定阈值：≤6 视为纯色条，>6 视为水印/内容行
+function matchChannels(sig, a, b) {
+	const x = a * 3, y = b * 3
+	let m = 0
+	if (sig[x] === sig[y]) m++
+	if (sig[x + 1] === sig[y + 1]) m++
+	if (sig[x + 2] === sig[y + 2]) m++
+	return m
+}
+
+/**
+ * 判断像素局部是否存在足够变化（排除纯色边框：其相邻值几乎恒定，而水印像素相差 ±2Δ·α）。
+ * @param {Uint8ClampedArray} px - 像素数据
+ * @param {number} i - 像素索引
+ * @param {number} width - 宽度
+ * @param {number} height - 高度
+ * @returns {boolean} 局部是否非恒定
+ */
+function hasLocalVariation(px, i, width, height) {
+	const off = i * 4
+	const x = i % width, y = (i / width) | 0
+	let rmin = px[off], rmax = px[off], gmin = px[off + 1], gmax = px[off + 1], bmin = px[off + 2], bmax = px[off + 2]
 	/**
-	 * 判断行是否均匀。
-	 * @param {number} y - 行号
-	 * @param {number} left - 左边界
-	 * @param {number} right - 右边界
-	 * @returns {boolean} 是否均匀
+	 * 检查邻居像素。
+	 * @param {number} j - 邻居像素索引
+	 * @returns {void}
 	 */
-	function rowUniform(y, left, right) {
-		let rmin = 255, rmax = 0, gmin = 255, gmax = 0, bmin = 255, bmax = 0
-		for (let x = left; x <= right; x++) {
-			const off = (y * width + x) * 4
-			const r = px[off], g = px[off + 1], b = px[off + 2]
-			if (r < rmin) rmin = r
-			if (r > rmax) rmax = r
-			if (g < gmin) gmin = g
-			if (g > gmax) gmax = g
-			if (b < bmin) bmin = b
-			if (b > bmax) bmax = b
-			if (rmax - rmin > THRESH || gmax - gmin > THRESH || bmax - bmin > THRESH) return false
+	const check = (j) => {
+		const o = j * 4
+		const r = px[o], g = px[o + 1], b = px[o + 2]
+		if (r < rmin) rmin = r; if (r > rmax) rmax = r
+		if (g < gmin) gmin = g; if (g > gmax) gmax = g
+		if (b < bmin) bmin = b; if (b > bmax) bmax = b
+	}
+	if (x > 0) check(i - 1)
+	if (x + 1 < width) check(i + 1)
+	if (y > 0) check(i - width)
+	if (y + 1 < height) check(i + width)
+	return rmax - rmin > VARIATION_MIN || gmax - gmin > VARIATION_MIN || bmax - bmin > VARIATION_MIN
+}
+
+/**
+ * 在有效掩码基础上叠加「局部非恒定」门控：排除纯色边框/纯色区域（其相邻值恒定≈0，
+ * 会以 100% 的伪周期污染周期/阈值估计；水印像素相邻值相差 ±2Δ·α≈9.6）。
+ * @param {Uint8ClampedArray} px - 像素数据
+ * @param {number} width - 宽度
+ * @param {number} height - 高度
+ * @param {Uint8Array | null} valid - 中性像素掩码
+ * @returns {Uint8Array} 工作掩码
+ */
+function buildActiveMask(px, width, height, valid) {
+	const mask = new Uint8Array(width * height)
+	for (let y = 0; y < height; y++) {
+		const row = y * width
+		for (let x = 0; x < width; x++) {
+			const i = row + x
+			if (valid && !valid[i]) continue
+			if (!hasLocalVariation(px, i, width, height)) continue
+			mask[i] = 1
 		}
-		return true
 	}
-	/**
-	 * 判断列是否均匀。
-	 * @param {number} x - 列号
-	 * @param {number} top - 上边界
-	 * @param {number} bottom - 下边界
-	 * @returns {boolean} 是否均匀
-	 */
-	function colUniform(x, top, bottom) {
-		let rmin = 255, rmax = 0, gmin = 255, gmax = 0, bmin = 255, bmax = 0
-		for (let y = top; y <= bottom; y++) {
-			const off = (y * width + x) * 4
-			const r = px[off], g = px[off + 1], b = px[off + 2]
-			if (r < rmin) rmin = r
-			if (r > rmax) rmax = r
-			if (g < gmin) gmin = g
-			if (g > gmax) gmax = g
-			if (b < bmin) bmin = b
-			if (b > bmax) bmax = b
-			if (rmax - rmin > THRESH || gmax - gmin > THRESH || bmax - bmin > THRESH) return false
+	return mask
+}
+
+/**
+ * 基于「水平方向局部周期一致性」圈出水印区域：同一位流位置（x 与 x±P）的重复像素应一致。
+ * 只依赖水平一致性（无需知道行偏移 r），避免与 r 的估计形成循环依赖；水印区域即使只占
+ * 整屏一小块，其像素也局部一致，而桌面/内容像素是随机散布的（一致性≈0.5）。
+ * @param {Int8Array} sig - 符号序列
+ * @param {number} width - 宽度
+ * @param {number} height - 高度
+ * @param {number} P - 像素周期
+ * @param {Uint8Array} active - 工作掩码（中性 AND 非恒定）
+ * @returns {Uint8Array | null} 区域掩码；若区域过小返回 null 表示回退 active
+ */
+function buildRegionMask(sig, width, height, P, active) {
+	const mask = new Uint8Array(width * height)
+	let regionCount = 0
+	for (let y = 0; y < height; y++) {
+		const row = y * width
+		for (let x = 0; x < width; x++) {
+			const i = row + x
+			if (!active[i]) continue
+			// 水平 P 偏移邻居的周期一致性（x 与 x±P 承载同一逻辑位）。
+			// 要求两侧邻居都存在且高度一致（6 通道比较中 ≥5 匹配），随机内容通过率极低。
+			if (x < P || x + P >= width) continue
+			if (!active[i - P] || !active[i + P]) continue
+			const m = matchChannels(sig, i, i - P) + matchChannels(sig, i, i + P)
+			if (m >= AGREE_THRESH * 6) { mask[i] = 1; regionCount++ }
 		}
-		return true
 	}
-	let top = 0
-	while (top < height && rowUniform(top, 0, width - 1)) top++
-	let bottom = height - 1
-	while (bottom >= top && rowUniform(bottom, 0, width - 1)) bottom--
-	if (top > bottom) return null
-	let left = 0
-	while (left < width && colUniform(left, top, bottom)) left++
-	let right = width - 1
-	while (right >= left && colUniform(right, top, bottom)) right--
-	if (left > right) return null
-	const newW = right - left + 1
-	const newH = bottom - top + 1
-	if (newW === width && newH === height) return null
-	if (newW * newH < 900) return null // 过小则不裁，避免误判
-	const newPx = new Uint8ClampedArray(newW * newH * 4)
-	for (let y = top; y <= bottom; y++) {
-		const srcStart = (y * width + left) * 4
-		const dstStart = ((y - top) * newW) * 4
-		newPx.set(px.subarray(srcStart, srcStart + newW * 4), dstStart)
-	}
-	return { px: newPx, width: newW, height: newH }
+	if (regionCount < REGION_MIN) return null
+	return mask
 }
 
 // 对某个 (行偏移 r, 相位 phase) 下的逻辑位做多数表决；若 MAGIC+len 自校验通过则返回文本，否则 null。
@@ -351,7 +395,7 @@ function autoCrop(px, width, height) {
  * @param {number} phase - 相位
  * @param {number[]} thresh - 阈值
  * @param {Uint8Array | null} valid - 有效掩码
- * @returns {Promise<string | null>} 解码文本或 null
+ * @returns {Promise<{text:string,bits:Uint8Array}|null>} 解码文本与还原位流；失败返回 null
  */
 async function vote(px, width, total, P, r, phase, thresh, valid) {
 	const paddedBits = P * 3
@@ -402,50 +446,83 @@ async function vote(px, width, total, P, r, phase, thresh, valid) {
 		try {
 			const decompressed = await inflateRaw(bytes)
 			if (!decompressed) return null
-			return new TextDecoder().decode(decompressed)
+			return { text: new TextDecoder().decode(decompressed), bits }
 		} catch {
 			return null
 		}
 
-	return new TextDecoder().decode(bytes)
+	return { text: new TextDecoder().decode(bytes), bits }
 }
 
 /**
- * 从像素数据内部解码。
+ * 在一个给定的有效掩码（可含区域限制）上完整解码：重算阈值→二值化→周期→行偏移→表决。
  * @param {Uint8ClampedArray} px - 像素数据
  * @param {number} width - 宽度
- * @param {number} height - 高度
- * @returns {Promise<string>} 解码文本
+ * @param {number} total - 像素总数
+ * @param {Uint8Array | null} valid - 有效掩码
+ * @returns {Promise<{P:number,r:number,phase:number,thresh:number[],bits:Uint8Array,text:string}|null>} 解码细节或 null
  */
-async function decodeFromPixelDataInternal(px, width, height) {
-	const total = px.length >> 2
-	if (total < 30) return ''
-	const valid = buildValidMask(px, total)
+async function decodeWithMask(px, width, total, valid) {
+	const height = total / width | 0
 	await new Promise((res) => setTimeout(res, 0))
 	const thresh = [
 		channelThreshold(px, total, valid, 0),
 		channelThreshold(px, total, valid, 1),
 		channelThreshold(px, total, valid, 2),
 	]
-	await new Promise((res) => setTimeout(res, 0))
 	const sig = buildSigFromThresh(px, total, thresh)
 	const P = findPeriodRowwise(sig, width, height, valid)
-	if (P < 3) return ''
+	if (P < 3) return null
 	await new Promise((res) => setTimeout(res, 0))
 	const r = findRowOffset(sig, width, height, P, valid)
 	await new Promise((res) => setTimeout(res, 0))
-	let result = await vote(px, width, total, P, r, 0, thresh, valid)
-	if (result !== null) return result
-	for (let phase = 1; phase < P; phase++) {
-		result = await vote(px, width, total, P, r, phase, thresh, valid)
-		if (result !== null) return result
+	for (let phase = 0; phase < P; phase++) {
+		const result = await vote(px, width, total, P, r, phase, thresh, valid)
+		if (result !== null) return { P, r, phase, thresh, bits: result.bits, text: result.text }
 		if ((phase & 31) === 0) await new Promise((res) => setTimeout(res, 0))
 	}
-	return ''
+	return null
 }
 
 /**
- * 从像素数据解码，含自动裁剪。
+ * 从像素数据内部解码（全自适应），返回细节或 null。
+ * @param {Uint8ClampedArray} px - 像素数据
+ * @param {number} width - 宽度
+ * @param {number} height - 高度
+ * @returns {Promise<{P:number,r:number,phase:number,thresh:number[],bits:Uint8Array,text:string}|null>} 解码细节或 null
+ */
+async function decodeDetailInternal(px, width, height) {
+	const total = px.length >> 2
+	if (total < 30) return null
+	const valid = buildValidMask(px, total)
+	// 在估计任何参数前，先用「局部非恒定」门控排除纯色边框/纯色块（否则其 100% 伪周期
+	// 会污染周期/阈值估计）。工作掩码 = 中性 AND 非恒定。
+	const active = buildActiveMask(px, width, height, valid)
+
+	// 第一遍：用工作掩码估计周期 P 与行偏移 r。
+	// P/r 取 argmax，水印像素即使只占一小块也会稳定贡献，故在整屏混乱桌面上仍可靠。
+	await new Promise((res) => setTimeout(res, 0))
+	const thresh0 = [
+		channelThreshold(px, total, active, 0),
+		channelThreshold(px, total, active, 1),
+		channelThreshold(px, total, active, 2),
+	]
+	const sig0 = buildSigFromThresh(px, total, thresh0)
+	const P0 = findPeriodRowwise(sig0, width, height, active)
+	if (P0 < 3) return null
+	// 用水平周期一致性圈出水印区域（不依赖 r），把桌面/浏览器 UI 等无关部分排除，
+	// 避免其随机噪声淹没水印多数表决；也避免稀疏行采样落在桌面噪声行上。
+	const region = buildRegionMask(sig0, width, height, P0, active)
+	const mask = region ?? active
+	const res = await decodeWithMask(px, width, total, mask)
+	if (res !== null) return res
+	// 区域解码失败则回退到工作掩码再试（防止误判区域过小/误杀）
+	if (region) return await decodeWithMask(px, width, total, active)
+	return null
+}
+
+/**
+ * 从像素数据解码。
  * @param {Uint8ClampedArray} px - 像素数据
  * @param {number} width - 宽度
  * @returns {Promise<string>} 解码文本
@@ -453,15 +530,76 @@ async function decodeFromPixelDataInternal(px, width, height) {
 async function decodeFromPixelData(px, width) {
 	const total = px.length >> 2
 	if (total < 30) return ''
-	const height = total / width | 0
-	// 先尝试自动裁掉外围黑/白均匀边框（浏览器地址条、额外黑白条等），成功则直接返回
-	const cropped = autoCrop(px, width, height)
-	if (cropped) {
-		const res = await decodeFromPixelDataInternal(cropped.px, cropped.width, cropped.height)
-		if (res !== '') return res
-		// 裁剪后未解出则回退到原图（防止误裁），继续下方原图流程
+	return (await decodeDetailInternal(px, width, total / width | 0))?.text ?? ''
+}
+
+// 截图上的名义水印信号振幅 ≈ Δ×α = 80×0.06 ≈ 4.8。
+// 完好的中性像素，其每通道相对阈值 th 的偏移 = +4.8（符号方向恰好与模板一致），
+// 被篡改后偏移可为任意值。据此把「带符号距离 a = t·(v−th)」平滑映射为损坏置信度：
+//   a ≥ +4.8 → 0（明显完好），a ≤ −4.8 → 1（明显损坏），中间线性。
+// 彩色内容像素无法判定（水印被内容淹没），置信度保持 0。
+const SIGNAL_AMP = 4.8
+
+/**
+ * 计算损坏（被 P 过）置信度掩码：把中性像素的实测通道值与「由已解出位流重建的期望水印模板」
+ * 比对，逐像素输出 0..1 的浮点置信度（0=完好，1=明显被篡改）。彩色内容像素跳过不判。
+ * @param {Uint8ClampedArray} px - 像素数据
+ * @param {number} width - 宽度
+ * @param {number} height - 高度
+ * @param {number} P - 像素周期
+ * @param {number} r - 行偏移
+ * @param {number} phase - 相位
+ * @param {number[]} thresh - 三通道阈值
+ * @param {Int8Array} tpl - 期望符号模板（±1，长度 P*3）
+ * @returns {Float32Array} 损坏置信度掩码（0..1）
+ */
+function computeDamageMask(px, width, height, P, r, phase, thresh, tpl) {
+	const total = width * height
+	const conf = new Float32Array(total)
+	for (let p = 0; p < total; p++) {
+		const off = p * 4
+		const R = px[off], G = px[off + 1], B = px[off + 2]
+		// 彩色内容无法判定，跳过（其饱和度远超 CHROMA_THRESH）
+		if (Math.max(R, G, B) - Math.min(R, G, B) > CHROMA_THRESH) continue
+		const y = (p / width) | 0, x = p % width
+		const base = ((y * r + x + phase) % P) * 3
+		let sum = 0
+		for (let c = 0; c < 3; c++) {
+			const a = tpl[base + c] * (px[off + c] - thresh[c])
+			let d = 0.5 - a / (2 * SIGNAL_AMP)
+			if (d < 0) d = 0
+			else if (d > 1) d = 1
+			sum += d
+		}
+		conf[p] = sum / 3
 	}
-	return await decodeFromPixelDataInternal(px, width, height)
+	return conf
+}
+
+/**
+ * 全量解码并生成「被修改部位」掩码。用于检测图片中水印被破坏（被 P 过）的区域。
+ * @param {ImageData | HTMLCanvasElement | Blob | HTMLImageElement} input - 输入图像
+ * @returns {Promise<{text:string,width:number,height:number,data:Uint8ClampedArray,mask:Float32Array|null}>} 解码细节与损坏置信度掩码（mask 为 null 表示未检出水印）
+ */
+export async function decodeWatermarkDetail(input) {
+	try {
+		const { data, width, height } = await toImageData(input)
+		const total = data.length >> 2
+		if (total < 30) return { text: '', width, height, data, mask: null }
+		const detail = await decodeDetailInternal(data, width, height)
+		if (!detail) return { text: '', width, height, data, mask: null }
+		const { P, r, phase, thresh, bits, text } = detail
+		// 重建「实际发射到画布上的符号模板」：bits 是解扰后的原始数据位，异或回白化掩码
+		// 即得 +Δ/−Δ 的符号（encoded 符号）。比对时用的正是这个符号。
+		const paddedBits = P * 3
+		const whiten = buildWhitenMask(paddedBits)
+		const tpl = new Int8Array(paddedBits)
+		for (let bi = 0; bi < paddedBits; bi++) tpl[bi] = bits[bi] ^ whiten[bi] ? 1 : -1
+		const mask = computeDamageMask(data, width, height, P, r, phase, thresh, tpl)
+		return { text, width, height, data, mask }
+	} catch {
+		return { text: '', width: 0, height: 0, data: new Uint8ClampedArray(0), mask: null }
+	}
 }
 
 /**

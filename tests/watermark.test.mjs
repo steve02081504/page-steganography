@@ -50,7 +50,7 @@ test.after(async () => {
  */
 async function gotoPage(page) {
 	await page.goto(fileUrl)
-	await page.waitForFunction(() => !!window.__watermarkTest)
+	await page.waitForFunction(() => !!window.watermark)
 }
 
 // page.evaluate 无法正确序列化 Node Buffer，统一转 base64 字符串传递
@@ -76,7 +76,7 @@ async function decodeBuffer(page, buffer, mime) {
 			const u = new Uint8Array(bin.length)
 			for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i)
 			const blob = new Blob([u], { type: mime })
-			return await window.__watermarkTest.decodeWatermark(blob)
+			return await window.watermark.decodeWatermark(blob)
 		},
 		{ b64: toB64(buffer), mime }
 	)
@@ -351,7 +351,7 @@ async function padAndDecode(page, shot, pad) {
 		// 中间贴原图
 		ctx.drawImage(bmp, pad.left, pad.top)
 		const outBlob = await new Promise((res) => c.toBlob(res, 'image/png'))
-		return await window.__watermarkTest.decodeWatermark(outBlob)
+		return await window.watermark.decodeWatermark(outBlob)
 	}, { b64, pad })
 }
 
@@ -377,6 +377,126 @@ test('截图含上下左右黑白边框仍可解码（PNG，四周加无关条�
 		}
 })
 
+// 纯色背景（如纯黄/纯黑/纯粉）下，遮罩以 OVERLAY_ALPHA 合成后像素不再是中性灰
+// （彩色背景透过 (1-α) 渗出），饱和度掩码会整体失效而回退到全像素解码。
+// 验证该回退路径在无花哨内容干扰的纯色页面上仍可恢复水印。
+test('纯色页面背景（黄/黑/粉）仍可解码', async () => {
+	const backgrounds = ['#ffff00', '#000000', '#ff00ff'] // 纯黄、纯黑、纯粉
+	for (const bg of backgrounds)
+		for (const text of SAMPLES) {
+			const page = await browser.newPage()
+			try {
+				await gotoPage(page)
+				await page.evaluate((bg) => { document.body.style.background = bg }, bg)
+				await page.locator('#input').fill(text)
+				await page.waitForTimeout(250)
+				const shot = await page.screenshot({ fullPage: true })
+				assert.equal(await decodeBuffer(page, shot, 'image/png'), text, `纯色 ${bg} 还原 "${text}"`)
+			} finally {
+				await page.close()
+			}
+		}
+})
+
+// 把整页截图 1:1 贴到一张大得多的「混乱桌面」画布上，四周铺满随机彩色+中性噪声，
+// 模拟用户直接截屏整个桌面、浏览器只占一小块。全自适应解码应只认水印区域。
+/**
+ * 把截图贴到大型混乱桌面画布并解码。
+ * @param {import('playwright-core').Page} page - 页面实例
+ * @param {Buffer} shot - 整页截图
+ * @param {number} seed - 桌面噪声种子
+ * @returns {Promise<string>} 解码文本
+ */
+async function pasteOnDesktopAndDecode(page, shot, seed) {
+	const b64 = shot.toString('base64')
+	return await page.evaluate(async ({ b64, seed }) => {
+		const bin = atob(b64)
+		const u = new Uint8Array(bin.length)
+		for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i)
+		const blob = new Blob([u], { type: 'image/png' })
+		const bmp = await createImageBitmap(blob)
+		const pad = bmp.width * 2, padV = bmp.height
+		const W = bmp.width + pad * 2, H = bmp.height + padV * 2
+		const c = document.createElement('canvas')
+		c.width = W; c.height = H
+		const ctx = c.getContext('2d', { willReadFrequently: true })
+		// 混乱桌面：用随机彩色马赛克铺满整个画布（高饱和，被中性掩码排除），
+		// 再叠少量中性灰/黑白块（中性但非周期，考验周期一致性分离）。
+		let a = seed >>> 0
+		/**
+		 * 生成随机数。
+		 * @returns {number} 随机数
+		 */
+		const rnd = () => { a |= 0; a = (a + 0x6d2b79f5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296 }
+		/**
+		 * 生成随机十六进制颜色
+		 * @returns {string} 颜色值
+		 */
+		const hex = () => '#' + Math.floor(rnd() * 0xffffff).toString(16).padStart(6, '0')
+		for (let y = 0; y < H; y += 96)
+			for (let x = 0; x < W; x += 96) {
+				ctx.fillStyle = rnd() < 0.2 ? `rgb(${Math.floor(rnd() * 256)},${Math.floor(rnd() * 256)},${Math.floor(rnd() * 256)})` : hex()
+				ctx.fillRect(x, y, 96, 96)
+			}
+		// 铺满后再随机叠中性灰/黑白块（制造中性但非周期的内容）
+		for (let i = 0; i < 300; i++) {
+			const x = Math.floor(rnd() * W), y = Math.floor(rnd() * H)
+			const w = 30 + Math.floor(rnd() * 200), h = 30 + Math.floor(rnd() * 200)
+			ctx.fillStyle = `rgb(${Math.floor(rnd() * 256)},${Math.floor(rnd() * 256)},${Math.floor(rnd() * 256)})`
+			ctx.fillRect(x, y, w, h)
+		}
+		// 中间 1:1 贴浏览器截图
+		ctx.drawImage(bmp, pad, padV)
+		const outBlob = await new Promise((res) => c.toBlob(res, 'image/png'))
+		return await window.watermark.decodeWatermark(outBlob)
+	}, { b64, seed })
+}
+
+test('整屏混乱桌面、浏览器仅占一小块仍可解码', async () => {
+	for (const text of SAMPLES.slice(0, 1))
+		for (const seed of [1, 2, 3]) {
+			const page = await browser.newPage()
+			try {
+				await gotoPage(page)
+				await page.locator('#input').fill(text)
+				await page.waitForTimeout(200)
+				const shot = await page.screenshot({ fullPage: true })
+				assert.equal(
+					await pasteOnDesktopAndDecode(page, shot, seed),
+					text,
+					`混乱桌面 seed=${seed} 还原 "${text}"`
+				)
+			} finally {
+				await page.close()
+			}
+		}
+})
+
+// 顶部加一条「非均匀」浏览器工具栏（深色渐变+文字），它不是纯色均匀条，旧 autoCrop 裁不掉，
+// 靠逐像素周期一致性把它自动忽略。
+test('顶部非均匀浏览器工具栏仍可解码', async () => {
+	const text = SAMPLES[0]
+	const page = await browser.newPage()
+	try {
+		await gotoPage(page)
+		await page.locator('#input').fill(text)
+		await page.waitForTimeout(200)
+		await page.evaluate(() => {
+			const bar = document.createElement('div')
+			bar.id = 'fake-toolbar'
+			bar.style.cssText = 'position:fixed;left:0;top:0;right:0;height:64px;z-index:2147483646;'
+				+ 'background:linear-gradient(135deg,#1b3a2a,#2e5d46);color:#fff;font:14px/64px sans-serif;padding:0 12px;'
+			bar.textContent = '地址栏  https://example.com  ★ 书签栏  文件 编辑 视图 收藏'
+			document.body.appendChild(bar)
+		})
+		await page.waitForTimeout(200)
+		const shot = await page.screenshot({ fullPage: true })
+		assert.equal(await decodeBuffer(page, shot, 'image/png'), text, '顶部工具栏还原')
+	} finally {
+		await page.close()
+	}
+})
+
 test('局部裁剪再加黑白边框仍可解码', async () => {
 	const pad = { top: 12, bottom: 12, left: 12, right: 12, topColor: '#000000', bottomColor: '#ffffff', leftColor: '#000000', rightColor: '#ffffff' }
 	for (const text of SAMPLES.slice(0, 1)) {
@@ -394,5 +514,74 @@ test('局部裁剪再加黑白边框仍可解码', async () => {
 		} finally {
 			await page.close()
 		}
+	}
+})
+
+// 篡改指定矩形（用不透明中性灰覆盖、抹掉该处水印），模拟「被 P 过」的区域，返回解码细节与损坏掩码。
+/**
+ * 篡改矩形并做细节解码。
+ * @param {import('playwright-core').Page} page - 页面实例
+ * @param {Buffer} shot - 整页截图
+ * @param {number} x - 篡改区横坐标
+ * @param {number} y - 篡改区纵坐标
+ * @param {number} w - 篡改区宽度
+ * @param {number} h - 篡改区高度
+ * @returns {Promise<{text:string,width:number,height:number,mask:Uint8Array|null}>} 解码细节
+ */
+async function tamperAndDetail(page, shot, x, y, w, h) {
+	const b64 = shot.toString('base64')
+	return await page.evaluate(async ({ b64, x, y, w, h }) => {
+		const bin = atob(b64)
+		const u = new Uint8Array(bin.length)
+		for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i)
+		const blob = new Blob([u], { type: 'image/png' })
+		const bmp = await createImageBitmap(blob)
+		const c = document.createElement('canvas')
+		c.width = bmp.width; c.height = bmp.height
+		const ctx = c.getContext('2d', { willReadFrequently: true })
+		ctx.drawImage(bmp, 0, 0)
+		// 用不透明中性灰覆盖，抹掉该处的水印显微扰动（模拟 P 图）
+		ctx.fillStyle = 'rgb(128,128,128)'
+		ctx.fillRect(x, y, w, h)
+		const outBlob = await new Promise((res) => c.toBlob(res, 'image/png'))
+		return await window.watermark.decodeWatermarkDetail(outBlob)
+	}, { b64, x, y, w, h })
+}
+
+// 验证「被修改部位」检测：在纯水印空白带上盖一块中性灰，解码应仍成功，
+// 且损坏掩码应大面积覆盖被篡改矩形、而对未篡改的空白带几乎不误报。
+test('修改检测：篡改区域被掩码高亮，未篡改区域不误报', async () => {
+	const text = SAMPLES[0]
+	const page = await browser.newPage()
+	try {
+		await gotoPage(page)
+		await page.locator('#input').fill(text)
+		await page.waitForTimeout(200)
+		const W = await page.evaluate(() => document.querySelector('canvas[data-watermark]').width)
+		const shot = await page.screenshot({ fullPage: true })
+		// 顶部 2..18 是纯水印空白带（无页面内容，见「全自动化」测试）
+		const t = { x: 220, y: 2, w: 160, h: 16 } // 篡改区
+		const c = { x: 620, y: 2, w: 160, h: 16 } // 干净对照区
+		assert.ok(t.x + t.w < W && c.x + c.w < W, `画布宽度 ${W} 需容纳测试区域`)
+		const detail = await tamperAndDetail(page, shot, t.x, t.y, t.w, t.h)
+		assert.equal(detail.text, text, '篡改后仍能解码出水印')
+		assert.ok(detail.mask, '应生成损坏掩码')
+		/**
+		 * 计算区域内的平均损坏置信度（0..1）。
+		 * @param {object} r - 区域
+		 * @returns {number} 平均置信度
+		 */
+		const cover = (r) => {
+			let s = 0, n = 0
+			for (let yy = r.y; yy < r.y + r.h; yy++)
+				for (let xx = r.x; xx < r.x + r.w; xx++) { n++; s += detail.mask[yy * detail.width + xx] }
+			return n ? s / n : 0
+		}
+		const tCover = cover(t)
+		const cCover = cover(c)
+		assert.ok(tCover > 0.3, `篡改区平均置信度 ${tCover.toFixed(2)} 应 > 0.3`)
+		assert.ok(cCover < 0.1, `干净区平均置信度 ${cCover.toFixed(2)} 应 < 0.1`)
+	} finally {
+		await page.close()
 	}
 })

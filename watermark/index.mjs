@@ -1,4 +1,4 @@
-import { MAGIC, MAGIC_BITS, packetPeriodBits, packetPeriodPixels, buildWhitenMask, DELTA, flagPos } from './format.mjs'
+import { MAGIC, MAGIC_BITS, packetPeriodPixels, buildWhitenMask, DELTA, flagPos } from './format.mjs'
 
 // 现代浏览器压缩：优先使用内置 CompressionStream('deflate-raw')，无额外头、压缩比高；
 // 时间不敏感，取“更小体积”优先。不可用时回退为不压缩（保持兼容）。
@@ -76,7 +76,6 @@ async function buildPacket(text) {
 			if (compressed && compressed.length < raw.length) { payload = compressed; flag = 1 }
 		} catch { /** 忽略压缩失败 */ }
 
-	const periodBits = packetPeriodBits(payload.length)
 	const P = packetPeriodPixels(payload.length)
 	const paddedBits = P * 3
 	const packet = new Uint8Array(Math.ceil(paddedBits / 8))
@@ -105,19 +104,15 @@ async function buildPacket(text) {
  * @returns {number} 灰度值
  */
 function sampleBackgroundGray() {
-	const nodes = []
-	let node = document.body || document.documentElement
-	for (let i = 0; i < 3 && node; i++) { nodes.push(node); node = node.parentElement }
-	let chosen = null
-	for (const n of nodes) {
-		const cs = getComputedStyle(n)
-		const m = cs.backgroundColor.match(/rgba?\((\d+)[\s,]+(\d+)[\s,]+(\d+)/)
+	let chosen = { r: 245, g: 245, b: 245 }
+	for (let node = document.body || document.documentElement, i = 0; i < 3 && node; i++, node = node.parentElement) {
+		const bg = getComputedStyle(node).backgroundColor
+		const m = bg.match(/rgba?\((\d+)[\s,]+(\d+)[\s,]+(\d+)/)
 		if (!m) continue
-		const alphaMatch = cs.backgroundColor.match(/rgba?\([^)]*,[\s,]*([\d.]+)\)/)
+		const alphaMatch = bg.match(/rgba?\([^)]*,[\s,]*([\d.]+)\)/)
 		const a = alphaMatch ? parseFloat(alphaMatch[1]) : 1
 		if (a > 0.1) { chosen = { r: +m[1], g: +m[2], b: +m[3] }; break }
 	}
-	chosen = chosen || { r: 245, g: 245, b: 245 }
 	return Math.round(0.2126 * chosen.r + 0.587 * chosen.g + 0.114 * chosen.b)
 }
 
@@ -167,12 +162,10 @@ async function renderOverlay() {
 	const canvas = ensureOverlay()
 	const dpr = window.devicePixelRatio || 1
 	const doc = document.documentElement
-	const contentWidth = Math.max(doc.scrollWidth, doc.offsetWidth, window.innerWidth)
-	const contentHeight = Math.max(doc.scrollHeight, doc.offsetHeight, window.innerHeight)
 	// 设备像素尺寸必须与 CSS 显示尺寸严格一致（devicePx / cssPx === dpr），
 	// 否则浏览器会对其做亚像素重采样（插值），把逐像素的 ±Δ 显微噪点抹糊，导致截图后无法解码。
-	const width = Math.max(1, Math.round(contentWidth * dpr))
-	const height = Math.max(1, Math.round(contentHeight * dpr))
+	const width = Math.max(1, Math.round(Math.max(doc.scrollWidth, doc.offsetWidth, window.innerWidth) * dpr))
+	const height = Math.max(1, Math.round(Math.max(doc.scrollHeight, doc.offsetHeight, window.innerHeight) * dpr))
 	if (canvas.width !== width) canvas.width = width
 	if (canvas.height !== height) canvas.height = height
 	canvas.style.width = (width / dpr) + 'px'
