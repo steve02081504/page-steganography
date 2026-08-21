@@ -1,0 +1,330 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+
+<head>
+	<meta charset="UTF-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<title>页面水印加码 / 解码</title>
+	<style>
+		* {
+			box-sizing: border-box;
+		}
+
+		html,
+		body {
+			margin: 0;
+			padding: 0;
+			height: 100%;
+		}
+
+		body {
+			font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+			background: #f4f6fb;
+			color: #1f2937;
+		}
+
+		.wrap {
+			display: flex;
+			gap: 20px;
+			padding: 24px;
+			height: 100vh;
+			position: relative;
+			z-index: 1;
+		}
+
+		.panel {
+			flex: 1;
+			background: transparent;
+			border-radius: 14px;
+			box-shadow: 0 4px 20px rgba(0, 0, 0, .06);
+			padding: 18px;
+			display: flex;
+			flex-direction: column;
+			gap: 12px;
+			min-height: 0;
+			overflow: auto;
+		}
+
+		h2 {
+			margin: 0 0 4px;
+			font-size: 16px;
+		}
+
+		p.hint {
+			margin: 0;
+			color: #6b7280;
+			font-size: 12px;
+			line-height: 1.5;
+		}
+
+		textarea {
+			flex: 1;
+			min-height: 120px;
+			resize: vertical;
+			background: transparent;
+			border: 1px solid #d1d5db;
+			border-radius: 8px;
+			padding: 10px;
+			font-size: 14px;
+			line-height: 1.6;
+			font-family: inherit;
+		}
+
+		.row {
+			display: flex;
+			gap: 8px;
+			flex-wrap: wrap;
+		}
+
+		button {
+			border: 0;
+			border-radius: 8px;
+			padding: 8px 14px;
+			font-size: 13px;
+			cursor: pointer;
+			color: #fff;
+			background: #2563eb;
+		}
+
+		button.secondary {
+			background: #e5e7eb;
+			color: #374151;
+		}
+
+		.drop {
+			flex: 1;
+			min-height: 200px;
+			border: 2px dashed #cbd5e1;
+			border-radius: 10px;
+			display: flex;
+			flex-direction: column;
+			align-items: center;
+			justify-content: center;
+			gap: 8px;
+			color: #6b7280;
+			font-size: 13px;
+			text-align: center;
+			cursor: pointer;
+			transition: border-color .2s, background .2s;
+			position: relative;
+		}
+
+		.drop.over {
+			border-color: #2563eb;
+			background: #eff6ff;
+		}
+
+		.drop img {
+			max-width: 100%;
+			max-height: 240px;
+			border-radius: 8px;
+		}
+
+		.drop>input[type=file] {
+			position: absolute;
+			inset: 0;
+			width: 100%;
+			height: 100%;
+			opacity: 0;
+			cursor: pointer;
+		}
+
+		.drop>.inner {
+			position: relative;
+			z-index: 1;
+			pointer-events: none;
+		}
+
+		.result {
+			border-radius: 8px;
+			padding: 10px;
+			background: #f0fdf4;
+			border: 1px solid #bbf7d0;
+			color: #166534;
+			font-size: 13px;
+			white-space: pre-wrap;
+			word-break: break-all;
+			min-height: 40px;
+		}
+
+		.result.empty {
+			background: #f9fafb;
+			border-color: #e5e7eb;
+			color: #9ca3af;
+		}
+
+		.label {
+			font-size: 12px;
+			color: #6b7280;
+		}
+
+		@media (max-width: 768px) {
+			.wrap {
+				flex-direction: column;
+				height: auto;
+			}
+
+			.panel {
+				min-height: 40vh;
+			}
+		}
+	</style>
+</head>
+
+<body>
+	<div class="wrap">
+		<section class="panel">
+			<h2>加码（水印写入当前页面）</h2>
+			<p class="hint">导入 <code>watermark/index.mjs</code> 已自动在页面挂载一层半透明、不拦截点击的遮罩。修改下方文字会实时把水印内容以 LSB 方式隐写入遮罩像素中。</p>
+			<textarea id="input" placeholder="在此输入水印文字，内容会实时应用到当前页面遮罩…"></textarea>
+			<div class="row">
+				<button id="clear">删除水印</button>
+				<button id="toggle" class="secondary">隐藏遮罩</button>
+			</div>
+			<div class="label" id="status"></div>
+		</section>
+
+		<section class="panel">
+			<h2>解码（从截图 / 图片中提取水印文字）</h2>
+			<p class="hint">粘贴、拖入或选择图片（屏幕截图即可）。水印以半透明方式铺满整个文档，页面内容清晰可见且截图后仍可恢复；可多次尝试粘贴。</p>
+			<label class="drop" id="drop">
+				<input type="file" id="fileInput" accept="image/*">
+				<div class="inner">
+					<div>点击选择图片 / 拖入 / Ctrl+V 粘贴</div>
+					<div id="preview"></div>
+				</div>
+			</label>
+			<div class="label">解码结果：</div>
+			<div class="result empty" id="result">（尚未解码）</div>
+		</section>
+	</div>
+
+	<script type="module">
+		import { decodeWatermark } from './watermark/decode.mjs'
+		import { getWatermark, setWatermark } from './watermark/index.mjs'
+
+		window.__watermarkTest = { decodeWatermark, getWatermark, setWatermark }
+
+		const input = document.getElementById('input')
+		const status = document.getElementById('status')
+		const clearBtn = document.getElementById('clear')
+		const toggleBtn = document.getElementById('toggle')
+		const drop = document.getElementById('drop')
+		const preview = document.getElementById('preview')
+		const result = document.getElementById('result')
+		const fileInput = document.getElementById('fileInput')
+
+		input.addEventListener('input', () => {
+			setWatermark(input.value)
+			status.textContent = `当前水印：${getWatermark() || '（空）'}`
+		})
+
+		clearBtn.addEventListener('click', () => {
+			input.value = ''
+			setWatermark('')
+			status.textContent = '水印已删除'
+		})
+
+		toggleBtn.addEventListener('click', () => {
+			const canvas = document.querySelector('canvas[data-watermark]')
+			if (!canvas) return
+			const hidden = canvas.style.display === 'none'
+			canvas.style.display = hidden ? '' : 'none'
+			toggleBtn.textContent = hidden ? '隐藏遮罩' : '显示遮罩'
+		})
+
+		/**
+		 * 显示解码结果。
+		 * @param {string} text - 解码文本
+		 * @returns {void} 无返回值
+		 */
+		function showDecoded(text) {
+			result.textContent = text || '（未检测到水印内容）'
+			result.classList.toggle('empty', !text)
+		}
+
+		/**
+		 * 显示状态信息。
+		 * @param {string} msg - 状态文本
+		 * @returns {void} 无返回值
+		 */
+		function showStatus(msg) {
+			result.textContent = msg
+			result.classList.toggle('empty', !msg)
+		}
+
+		/**
+		 * 处理图片文件并解码。
+		 * @param {File} file - 图片文件
+		 * @returns {Promise<void>} 完成
+		 */
+		async function handleFile(file) {
+			if (!file || !file.type.startsWith('image/')) return
+			showStatus('正在解码…')
+			try {
+				const url = URL.createObjectURL(file)
+				const img = document.createElement('img')
+				/**
+				 *
+				 */
+				img.onerror = () => { URL.revokeObjectURL(url); showDecoded('') }
+				/**
+				 * 图片加载完成回调。
+				 * @returns {void} 无返回值
+				 */
+				img.onload = () => {
+					preview.textContent = ''
+					preview.appendChild(img)
+				}
+				img.src = url
+				const text = await decodeWatermark(file)
+				URL.revokeObjectURL(url)
+				showDecoded(text)
+			} catch {
+				showDecoded('')
+			}
+		}
+
+		fileInput.addEventListener('change', () => {
+			const file = fileInput.files && fileInput.files[0]
+			if (file) handleFile(file)
+			fileInput.value = ''
+		})
+
+		drop.addEventListener('dragover', (e) => {
+			e.preventDefault()
+			e.dataTransfer.dropEffect = 'copy'
+			drop.classList.add('over')
+		})
+		drop.addEventListener('dragleave', (e) => {
+			if (e.target === drop) drop.classList.remove('over')
+		})
+		drop.addEventListener('drop', (e) => {
+			e.preventDefault()
+			drop.classList.remove('over')
+			const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]
+			if (file) handleFile(file)
+		})
+
+		document.addEventListener('paste', (e) => {
+			const items = e.clipboardData?.items
+			let handled = false
+			if (items)
+				for (const item of items)
+					if (item.kind === 'file' && item.type.startsWith('image/')) {
+						const file = item.getAsFile()
+						if (file) { handleFile(file); handled = true; break }
+					}
+
+			if (!handled) {
+				const files = e.clipboardData?.files
+				if (files && files.length) { handleFile(files[0]); handled = true }
+			}
+			if (handled) e.preventDefault()
+		})
+
+		status.textContent = '模块已加载，遮罩已挂载'
+	</script>
+</body>
+
+</html>
