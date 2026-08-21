@@ -1,0 +1,554 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+
+<head>
+	<meta charset="UTF-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<title>图片往返压缩程度评测</title>
+	<style>
+		* {
+			box-sizing: border-box;
+		}
+
+		html,
+		body {
+			margin: 0;
+			padding: 0;
+			height: 100%;
+		}
+
+		body {
+			font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+			background: #f4f6fb;
+			color: #1f2937;
+		}
+
+		.wrap {
+			display: flex;
+			gap: 18px;
+			padding: 22px;
+			min-height: 100vh;
+		}
+
+		.panel {
+			flex: 1;
+			background: #fff;
+			border-radius: 14px;
+			box-shadow: 0 4px 20px rgba(0, 0, 0, .06);
+			padding: 18px;
+			display: flex;
+			flex-direction: column;
+			gap: 12px;
+			min-height: 0;
+			overflow: auto;
+		}
+
+		h2 {
+			margin: 0 0 4px;
+			font-size: 16px;
+		}
+
+		p.hint {
+			margin: 0;
+			color: #6b7280;
+			font-size: 12px;
+			line-height: 1.6;
+		}
+
+		.row {
+			display: flex;
+			gap: 8px;
+			flex-wrap: wrap;
+			align-items: center;
+		}
+
+		button {
+			border: 0;
+			border-radius: 8px;
+			padding: 8px 14px;
+			font-size: 13px;
+			cursor: pointer;
+			color: #fff;
+			background: #2563eb;
+		}
+
+		button:disabled {
+			opacity: .5;
+			cursor: not-allowed;
+		}
+
+		button.secondary {
+			background: #e5e7eb;
+			color: #374151;
+		}
+
+		.preview {
+			max-width: 100%;
+			max-height: 240px;
+			border-radius: 8px;
+			border: 1px solid #e5e7eb;
+		}
+
+		.meta {
+			font-size: 12px;
+			color: #6b7280;
+		}
+
+		.drop {
+			min-height: 160px;
+			border: 2px dashed #cbd5e1;
+			border-radius: 10px;
+			display: flex;
+			flex-direction: column;
+			align-items: center;
+			justify-content: center;
+			gap: 8px;
+			color: #6b7280;
+			font-size: 13px;
+			text-align: center;
+			cursor: pointer;
+			transition: border-color .2s, background .2s;
+			position: relative;
+		}
+
+		.drop.over {
+			border-color: #2563eb;
+			background: #eff6ff;
+		}
+
+		.drop img {
+			max-width: 100%;
+			max-height: 160px;
+			border-radius: 8px;
+		}
+
+		.drop>input[type=file] {
+			position: absolute;
+			inset: 0;
+			width: 100%;
+			height: 100%;
+			opacity: 0;
+			cursor: pointer;
+		}
+
+		.drop>.inner {
+			position: relative;
+			z-index: 1;
+			pointer-events: none;
+		}
+
+		.result {
+			border-radius: 8px;
+			padding: 10px;
+			background: #f9fafb;
+			border: 1px solid #e5e7eb;
+			font-size: 13px;
+			line-height: 1.7;
+		}
+
+		.result .kv {
+			display: flex;
+			justify-content: space-between;
+			gap: 12px;
+			padding: 3px 0;
+			border-bottom: 1px dashed #eef0f3;
+		}
+
+		.result .kv:last-child {
+			border-bottom: 0;
+		}
+
+		.result .k {
+			color: #6b7280;
+		}
+
+		.result .v {
+			font-weight: 600;
+			text-align: right;
+			word-break: break-all;
+		}
+
+		.good {
+			color: #16a34a;
+		}
+
+		.bad {
+			color: #dc2626;
+		}
+
+		.warn {
+			color: #d97706;
+		}
+
+		.status {
+			font-size: 12px;
+			color: #2563eb;
+			min-height: 16px;
+		}
+
+		.bar {
+			height: 8px;
+			border-radius: 4px;
+			background: #eef0f3;
+			overflow: hidden;
+			margin-top: 4px;
+		}
+
+		.bar>span {
+			display: block;
+			height: 100%;
+			background: #22c55e;
+		}
+
+		@media (max-width: 900px) {
+			.wrap {
+				flex-direction: column;
+			}
+		}
+	</style>
+</head>
+
+<body>
+	<div class="wrap">
+		<section class="panel">
+			<h2>① 测试图</h2>
+			<p class="hint">打开页面时已自动生成一张细密噪点测试图（细节越细，越能暴露压缩损失）。这就是基准。</p>
+			<div class="row">
+				<button id="copy" class="secondary" disabled>复制图片到剪贴板</button>
+			</div>
+			<div class="preview" id="origPreview"></div>
+			<div class="meta" id="origMeta"></div>
+			<p class="hint">点「复制」后，把图<strong>发到目标应用</strong>（如 Telegram、聊天/文档）走一圈，再从那复制回来，到右侧评测。</p>
+		</section>
+
+		<section class="panel">
+			<h2>② 传回图（压缩程度评测）</h2>
+			<p class="hint">把「发一圈」后复制回来的图粘贴/拖入这里，自动与生成的基准图对比，输出压缩 / 损失程度。</p>
+			<label class="drop" id="dropRet">
+				<input type="file" id="fileRet" accept="image/*">
+				<div class="inner">
+					<div>点击选择 / 拖入 / Ctrl+V 粘贴传回的图片</div>
+					<div id="retPreview"></div>
+				</div>
+			</label>
+			<div class="row">
+				<span class="hint">或在本页直接模拟有损通道：</span>
+				<button id="jpegQ" class="secondary" disabled>JPEG q=0.8</button>
+				<button id="webpQ" class="secondary" disabled>WebP q=0.8</button>
+				<button id="pngPass" class="secondary" disabled>PNG 无损</button>
+			</div>
+			<div class="status" id="status"></div>
+			<div class="result" id="result"></div>
+		</section>
+	</div>
+
+	<script type="module">
+		const CHANNELS = ['R', 'G', 'B']
+
+		const copyBtn = document.getElementById('copy')
+		const origPreview = document.getElementById('origPreview')
+		const origMeta = document.getElementById('origMeta')
+		const dropRet = document.getElementById('dropRet')
+		const fileRet = document.getElementById('fileRet')
+		const retPreview = document.getElementById('retPreview')
+		const status = document.getElementById('status')
+		const result = document.getElementById('result')
+		const jpegQ = document.getElementById('jpegQ')
+		const webpQ = document.getElementById('webpQ')
+		const pngPass = document.getElementById('pngPass')
+
+		let original = null
+
+		/**
+		 * 更新顶部状态条文字。
+		 * @param {string} msg - 要显示的状态信息
+		 */
+		function showStatus(msg) { status.textContent = msg }
+
+		/**
+		 * 确定性伪随机（splitmix32），保证每次生成相同，便于复现。
+		 * @param {number} a - 种子值
+		 * @returns {() => number} 返回 [0,1) 区间伪随机数的函数
+		 */
+		function mulberry32(a) {
+			return function () {
+				a |= 0; a = (a + 0x6D2B79F5) | 0
+				let t = Math.imul(a ^ (a >>> 15), 1 | a)
+				t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+				return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+			}
+		}
+
+		/**
+		 * 生成细密噪点测试图（RGB 全随机，细节极细，最能暴露压缩伪影）。
+		 * @param {number} w - 宽
+		 * @param {number} h - 高
+		 * @returns {HTMLCanvasElement} 画布
+		 */
+		function generateTestImage(w, h) {
+			const rand = mulberry32(0x9e3779b9)
+			const c = document.createElement('canvas')
+			c.width = w
+			c.height = h
+			const ctx = c.getContext('2d')
+			const img = ctx.createImageData(w, h)
+			const d = img.data
+			for (let p = 0; p < w * h; p++) {
+				const o = p * 4
+				d[o] = (rand() * 256) | 0
+				d[o + 1] = (rand() * 256) | 0
+				d[o + 2] = (rand() * 256) | 0
+				d[o + 3] = 255
+			}
+			ctx.putImageData(img, 0, 0)
+			return c
+		}
+
+		/**
+		 * 生成 800×600 细密噪点测试图并放入左侧预览、启用各操作按钮。
+		 * @returns {Promise<void>}
+		 */
+		async function setupTestImage() {
+			const canvas = generateTestImage(800, 600)
+			const blob = await new Promise((r) => canvas.toBlob(r, 'image/png'))
+			original = { canvas, width: 800, height: 600, type: 'image/png', size: blob.size }
+			origPreview.textContent = ''
+			const img = document.createElement('img')
+			img.className = 'preview'
+			img.src = canvas.toDataURL('image/png')
+			origPreview.appendChild(img)
+			origMeta.textContent = '800×600 · PNG · ' + fmtSize(blob.size)
+			copyBtn.disabled = false
+			jpegQ.disabled = webpQ.disabled = pngPass.disabled = false
+			showStatus('测试图已就绪，可复制发走。')
+		}
+		setupTestImage()
+
+		copyBtn.addEventListener('click', async () => {
+			if (!original) return
+			showStatus('正在写入剪贴板…')
+			try {
+				const blob = await new Promise((r) => original.canvas.toBlob(r, 'image/png'))
+				const item = new ClipboardItem({ 'image/png': blob })
+				await navigator.clipboard.write([item])
+				showStatus('已复制。请发到目标应用走一圈后复制回来，粘贴到右侧。')
+			} catch (e) {
+				showStatus('复制失败（可能需要 HTTPS / 安全上下文）：' + e.message)
+			}
+		})
+
+		/**
+		 * 把字节数格式化为人类可读的大小。
+		 * @param {number} bytes - 字节数
+		 * @returns {string} 格式化后的大小字符串
+		 */
+		function fmtSize(bytes) {
+			if (bytes < 1024) return bytes + ' B'
+			if (bytes < 1048576) return (bytes / 1024).toFixed(1) + ' KB'
+			return (bytes / 1048576).toFixed(2) + ' MB'
+		}
+
+		/**
+		 * 把画布缩放到指定尺寸并取回像素数据。
+		 * @param {HTMLCanvasElement} canvas - 源画布
+		 * @param {number} w - 目标宽
+		 * @param {number} h - 目标高
+		 * @returns {ImageData} 缩放后的像素数据
+		 */
+		function scaledPixels(canvas, w, h) {
+			const c = document.createElement('canvas')
+			c.width = w
+			c.height = h
+			const ctx = c.getContext('2d', { willReadFrequently: true })
+			ctx.drawImage(canvas, 0, 0, w, h)
+			return ctx.getImageData(0, 0, w, h)
+		}
+
+		/**
+		 * 计算两张像素图之间的 MAE / RMSE / PSNR / 像素差异占比等指标。
+		 * @param {ImageData} a - 参考像素图
+		 * @param {ImageData} b - 待比较像素图（须与 a 同尺寸）
+		 * @returns {{mae: number, rmse: number, psnr: number, changed: number, perChannel: number[]}} 指标对象
+		 */
+		function pixelMetrics(a, b) {
+			const n = a.width * a.height
+			const da = a.data, db = b.data
+			const maeCh = [0, 0, 0], mseCh = [0, 0, 0]
+			let changed = 0
+			for (let p = 0; p < n; p++) {
+				const o = p * 4
+				let maxd = 0
+				for (let c = 0; c < 3; c++) {
+					const d = Math.abs(da[o + c] - db[o + c])
+					maeCh[c] += d
+					mseCh[c] += d * d
+					if (d > maxd) maxd = d
+				}
+				if (maxd > 5) changed++
+			}
+			const mae = maeCh.reduce((s, v) => s + v, 0) / (n * 3)
+			const mse = mseCh.reduce((s, v) => s + v, 0) / (n * 3)
+			const rmse = Math.sqrt(mse)
+			const psnr = rmse === 0 ? Infinity : 20 * Math.log10(255 / rmse)
+			return { mae, rmse, psnr, changed: changed / n, perChannel: maeCh.map((v) => v / n) }
+		}
+
+		/**
+		 * 对一次传回的图片与原始测试图做对比并渲染评测结果。
+		 * @param {{canvas: HTMLCanvasElement, width: number, height: number, type: string, size: number}} ret - 传回的图片信息
+		 * @returns {Promise<void>}
+		 */
+		function evaluate(ret) {
+			if (!original) { showStatus('请先在左侧生成测试图。'); return }
+			result.innerHTML = ''
+
+			/**
+			 * 追加一行「键 / 值」展示。
+			 * @param {string} k - 键文本
+			 * @param {string} v - 值文本
+			 * @param {string} cls - 附加的 CSS 类（good/warn/bad）
+			 */
+			const mk = (k, v, cls = '') => {
+				const row = document.createElement('div')
+				row.className = 'kv'
+				row.innerHTML = '<span class="k">' + k + '</span>'
+				const val = document.createElement('span')
+				val.className = 'v ' + cls
+				val.textContent = v
+				row.appendChild(val)
+				result.appendChild(row)
+			}
+
+			const sameDims = ret.width === original.width && ret.height === original.height
+			const dims = sameDims
+				? ret.width + '×' + ret.height
+				: original.width + '×' + original.height + ' → ' + ret.width + '×' + ret.height
+			mk('分辨率', dims, sameDims ? '' : 'warn')
+
+			const ratio = original.size > 0 ? ret.size / original.size : 1
+			mk('文件大小', fmtSize(original.size) + ' → ' + fmtSize(ret.size) + '（×' + ratio.toFixed(2) + '）', ratio <= 1 ? '' : 'warn')
+			mk('传回格式', ret.type)
+
+			const a = scaledPixels(original.canvas, original.width, original.height)
+			const b = scaledPixels(ret.canvas, original.width, original.height)
+			const m = pixelMetrics(a, b)
+
+			const psnrTxt = m.psnr === Infinity ? '∞' : m.psnr.toFixed(1) + ' dB'
+			const psnrCls = m.psnr >= 35 ? 'good' : m.psnr >= 25 ? 'warn' : 'bad'
+			mk('PSNR（越高越好）', psnrTxt, psnrCls)
+			if (m.psnr !== Infinity) {
+				const bar = document.createElement('div')
+				bar.className = 'bar'
+				const fill = document.createElement('span')
+				fill.style.width = Math.min(100, (m.psnr / 50) * 100) + '%'
+				fill.style.background = m.psnr >= 35 ? '#22c55e' : m.psnr >= 25 ? '#d97706' : '#dc2626'
+				bar.appendChild(fill)
+				result.appendChild(bar)
+			}
+
+			mk('平均绝对误差 MAE（越低越好）', m.mae.toFixed(2) + ' / 255', m.mae < 3 ? 'good' : m.mae < 10 ? 'warn' : 'bad')
+			mk('像素差异占比（|Δ|>5）', (m.changed * 100).toFixed(1) + '%', m.changed < 0.1 ? 'good' : m.changed < 0.5 ? 'warn' : 'bad')
+			mk('单通道 MAE', CHANNELS.map((c, i) => c + ':' + m.perChannel[i].toFixed(1)).join('  '))
+
+			let verdict
+			if (m.psnr >= 35) verdict = '几乎无损（肉眼难辨，可认为没怎么压）'
+			else if (m.psnr >= 25) verdict = '轻度损失，属正常有损压缩'
+			else if (m.psnr >= 15) verdict = '明显压缩痕迹，细节丢失多'
+			else verdict = '严重损坏，细微信号几乎全被抹掉'
+			mk('结论', verdict, m.psnr >= 25 ? 'good' : 'bad')
+
+			showStatus('评测完成。')
+		}
+
+		/**
+		 * 用指定格式/质量对测试图做一次有损重编码并评测。
+		 * @param {string} type - MIME 类型（如 image/jpeg）
+		 * @param {number} quality - 质量参数 0..1，PNG 可省略
+		 * @returns {Promise<void>}
+		 */
+		async function simulateChannel(type, quality) {
+			if (!original) return
+			showStatus('正在用 ' + type + (quality ? ' q=' + quality : '') + ' 重编码…')
+			const c = document.createElement('canvas')
+			c.width = original.width
+			c.height = original.height
+			c.getContext('2d').drawImage(original.canvas, 0, 0)
+			const blob = await new Promise((r) => c.toBlob(r, type, quality))
+			// 关键：必须把压缩后的 blob 重新解码回像素，才能对比到真正的有损结果（否则比对的是无损原始像素，PSNR 恒为 ∞）。
+			const bitmap = await createImageBitmap(blob)
+			const dec = document.createElement('canvas')
+			dec.width = bitmap.width
+			dec.height = bitmap.height
+			dec.getContext('2d').drawImage(bitmap, 0, 0)
+			retPreview.textContent = ''
+			const img = document.createElement('img')
+			img.src = URL.createObjectURL(blob)
+			retPreview.appendChild(img)
+			evaluate({ canvas: dec, width: dec.width, height: dec.height, type: type + (quality ? ' q=' + quality : ''), size: blob.size })
+			showStatus('已用 ' + type + (quality ? ' q=' + quality : '') + ' 模拟一次有损往返。')
+		}
+
+		jpegQ.addEventListener('click', () => simulateChannel('image/jpeg', 0.8))
+		webpQ.addEventListener('click', () => simulateChannel('image/webp', 0.8))
+		pngPass.addEventListener('click', () => simulateChannel('image/png'))
+
+		/**
+		 * 处理粘贴/拖放/文件选择的图片 blob 并评测。
+		 * @param {Blob} blob - 图片 blob
+		 * @returns {Promise<void>}
+		 */
+		async function handleReturned(blob) {
+			if (!blob || !blob.type.startsWith('image/')) return
+			if (!original) { showStatus('请先在左侧生成测试图。'); return }
+			showStatus('正在评测…')
+			const bitmap = await createImageBitmap(blob)
+			const c = document.createElement('canvas')
+			c.width = bitmap.width
+			c.height = bitmap.height
+			c.getContext('2d').drawImage(bitmap, 0, 0)
+			retPreview.textContent = ''
+			const img = document.createElement('img')
+			img.src = URL.createObjectURL(blob)
+			retPreview.appendChild(img)
+			evaluate({ canvas: c, width: bitmap.width, height: bitmap.height, type: blob.type || 'image/*', size: blob.size })
+		}
+
+		fileRet.addEventListener('change', () => {
+			const f = fileRet.files && fileRet.files[0]
+			if (f) handleReturned(f)
+			fileRet.value = ''
+		})
+		dropRet.addEventListener('dragover', (e) => {
+			e.preventDefault()
+			e.dataTransfer.dropEffect = 'copy'
+			dropRet.classList.add('over')
+		})
+		dropRet.addEventListener('dragleave', (e) => {
+			if (e.target === dropRet) dropRet.classList.remove('over')
+		})
+		dropRet.addEventListener('drop', (e) => {
+			e.preventDefault()
+			dropRet.classList.remove('over')
+			const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]
+			if (f) handleReturned(f)
+		})
+
+		document.addEventListener('paste', (e) => {
+			const items = e.clipboardData?.items
+			let handled = false
+			if (items)
+				for (const item of items)
+					if (item.kind === 'file' && item.type.startsWith('image/')) {
+						const file = item.getAsFile()
+						if (file) { handleReturned(file); handled = true; break }
+					}
+			if (!handled) {
+				const files = e.clipboardData?.files
+				if (files && files.length) { handleReturned(files[0]); handled = true }
+			}
+			if (handled) e.preventDefault()
+		})
+	</script>
+</body>
+
+</html>
