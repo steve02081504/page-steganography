@@ -245,21 +245,10 @@
 		/**
 		 * 显示解码结果。
 		 * @param {string} text - 解码文本
-		 * @returns {void} 无返回值
 		 */
 		function showDecoded(text) {
 			result.textContent = text || '（未检测到水印内容）'
 			result.classList.toggle('empty', !text)
-		}
-
-		/**
-		 * 显示状态信息。
-		 * @param {string} msg - 状态文本
-		 * @returns {void} 无返回值
-		 */
-		function showStatus(msg) {
-			result.textContent = msg
-			result.classList.toggle('empty', !msg)
 		}
 
 		// 显示用的置信度→透明度映射：线性会让低置信度的完好/噪声像素也带粉色（整图泛红）。
@@ -269,63 +258,52 @@
 
 		/**
 		 * 把损坏置信度（0..1）映射为显示透明度。
-		 * @param {number} c - 置信度
+		 * @param {number} confidence - 置信度
 		 * @returns {number} 透明度 0..1
 		 */
-		function confToAlpha(c) {
-			let a = (c - RED_KNEE) / (1 - RED_KNEE)
-			if (a <= 0) return 0
-			a = Math.pow(a, RED_GAMMA)
-			return Math.min(1, a)
+		function confToAlpha(confidence) {
+			const alpha = (confidence - RED_KNEE) / (1 - RED_KNEE)
+			return alpha <= 0 ? 0 : Math.min(1, Math.pow(alpha, RED_GAMMA))
 		}
 
 		/**
-		 * 重建带红色高亮的预览画布：完好像素保留原样；被修改的像素按损坏置信度染红，
-		 * 低置信度接近透明（接近白色），高置信度接近实红。
+		 * 重建带红色高亮的预览画布。
 		 * @param {HTMLImageElement} img - 原始图片
 		 * @param {{width:number,height:number,mask:Float32Array}} detail - 解码细节
 		 * @returns {HTMLCanvasElement} 高亮画布
 		 */
 		function buildHighlight(img, detail) {
+			const { width, height } = detail
 			const canvas = document.createElement('canvas')
-			canvas.width = detail.width
-			canvas.height = detail.height
-			const ctx = canvas.getContext('2d', { willReadFrequently: true })
-			ctx.drawImage(img, 0, 0, detail.width, detail.height)
-			const id = ctx.getImageData(0, 0, detail.width, detail.height)
-			const d = id.data
-			for (let p = 0; p < detail.width * detail.height; p++) {
-				const a = confToAlpha(detail.mask[p])
-				if (a <= 0) continue
-				const o = p * 4
-				d[o] = 255
-				d[o + 1] = 0
-				d[o + 2] = 0
-				d[o + 3] = Math.round(a * 255)
+			canvas.width = width
+			canvas.height = height
+			const context = canvas.getContext('2d', { willReadFrequently: true })
+			context.drawImage(img, 0, 0, width, height)
+			const imageData = context.getImageData(0, 0, width, height)
+			const { data } = imageData
+			for (let pixelIndex = 0; pixelIndex < width * height; pixelIndex++) {
+				const alpha = confToAlpha(detail.mask[pixelIndex])
+				if (alpha <= 0) continue
+				const offset = pixelIndex * 4
+				data[offset] = 255
+				data[offset + 1] = 0
+				data[offset + 2] = 0
+				data[offset + 3] = Math.round(alpha * 255)
 			}
-			ctx.putImageData(id, 0, 0)
+			context.putImageData(imageData, 0, 0)
 			return canvas
 		}
 
-		/**
-		 * 根据当前状态刷新预览与按钮。
-		 * @returns {void} 无返回值
-		 */
+		/** 根据当前状态刷新预览。 */
 		function updatePreview() {
 			preview.textContent = ''
 			if (!currentImg) return
-			if (maskVisible && currentDetail && currentDetail.mask)
-				preview.appendChild(buildHighlight(currentImg, currentDetail))
-			else
-				preview.appendChild(currentImg)
+			preview.appendChild(maskVisible && currentDetail?.mask ? buildHighlight(currentImg, currentDetail) : currentImg)
 		}
 
-		/**
-		 * 刷新修改部位按钮的可用态与文案。
-		 * @returns {void} 无返回值
-		 */
+		/** 刷新修改部位按钮的可用态与文案。 */
 		function updateMaskUI() {
-			const has = !!(currentDetail && currentDetail.mask)
+			const has = !!currentDetail?.mask
 			maskToggle.disabled = !has
 			maskToggle.textContent = has && maskVisible ? '隐藏修改部位' : '显示修改部位'
 		}
@@ -333,50 +311,44 @@
 		/**
 		 * 处理图片文件并解码。
 		 * @param {File} file - 图片文件
-		 * @returns {Promise<void>} 完成
 		 */
 		async function handleFile(file) {
-			if (!file || !file.type.startsWith('image/')) return
-			showStatus('正在解码…')
+			if (!file.type.startsWith('image/')) return
+			showDecoded('正在解码…')
 			currentDetail = null
 			maskVisible = false
 			updateMaskUI()
+			const url = URL.createObjectURL(file)
+			const img = document.createElement('img')
+			/**
+			 * 处理图片加载错误
+			 */
+			img.onerror = () => { URL.revokeObjectURL(url); showDecoded('') }
+			/**
+			 * 处理图片加载完成
+			 */
+			img.onload = () => { currentImg = img; updatePreview() }
+			img.src = url
 			try {
-				const url = URL.createObjectURL(file)
-				const img = document.createElement('img')
-				/**
-				 *
-				 */
-				img.onerror = () => { URL.revokeObjectURL(url); showDecoded('') }
-				/**
-				 * 图片加载完成回调。
-				 * @returns {void} 无返回值
-				 */
-				img.onload = () => {
-					currentImg = img
-					updatePreview()
-				}
-				img.src = url
-				const detail = await decodeWatermarkDetail(file)
+				currentDetail = await decodeWatermarkDetail(file)
 				URL.revokeObjectURL(url)
-				currentDetail = detail
 				updatePreview()
 				updateMaskUI()
-				showDecoded(detail.text)
+				showDecoded(currentDetail.text)
 			} catch {
 				showDecoded('')
 			}
 		}
 
 		maskToggle.addEventListener('click', () => {
-			if (!currentDetail || !currentDetail.mask) return
+			if (!currentDetail?.mask) return
 			maskVisible = !maskVisible
 			updatePreview()
 			updateMaskUI()
 		})
 
 		fileInput.addEventListener('change', () => {
-			const file = fileInput.files && fileInput.files[0]
+			const file = fileInput.files?.[0]
 			if (file) handleFile(file)
 			fileInput.value = ''
 		})
@@ -392,25 +364,17 @@
 		drop.addEventListener('drop', (e) => {
 			e.preventDefault()
 			drop.classList.remove('over')
-			const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]
+			const file = e.dataTransfer?.files?.[0]
 			if (file) handleFile(file)
 		})
 
 		document.addEventListener('paste', (e) => {
-			const items = e.clipboardData?.items
-			let handled = false
-			if (items)
-				for (const item of items)
-					if (item.kind === 'file' && item.type.startsWith('image/')) {
-						const file = item.getAsFile()
-						if (file) { handleFile(file); handled = true; break }
-					}
-
-			if (!handled) {
-				const files = e.clipboardData?.files
-				if (files && files.length) { handleFile(files[0]); handled = true }
-			}
-			if (handled) e.preventDefault()
+			const file = [...e.clipboardData?.items ?? []].find(
+				(item) => item.type.startsWith('image/')
+			)?.getAsFile?.() ?? e.clipboardData?.files?.[0]
+			if (!file) return
+			handleFile(file)
+			e.preventDefault()
 		})
 	</script>
 </body>

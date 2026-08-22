@@ -25,8 +25,8 @@ async function locateChromium() {
 	const candidates = ['chrome', 'msedge', 'chrome.exe', 'msedge.exe']
 	for (const name of candidates)
 		try {
-			const p = await where_command(name)
-			if (p) return p
+			const executablePath = await where_command(name)
+			if (executablePath) return executablePath
 		} catch { /** 尝试下一个 */ }
 
 	throw new Error('未能在 PATH 中找到 Chrome / Edge，请设置 CHROME_PATH 环境变量')
@@ -72,10 +72,10 @@ const toB64 = (buf) => buf.toString('base64')
 async function decodeBuffer(page, buffer, mime) {
 	return page.evaluate(
 		async ({ b64, mime }) => {
-			const bin = atob(b64)
-			const u = new Uint8Array(bin.length)
-			for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i)
-			const blob = new Blob([u], { type: mime })
+			const binary = atob(b64)
+			const bytes = new Uint8Array(binary.length)
+			for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index)
+			const blob = new Blob([bytes], { type: mime })
 			return await window.watermark.decodeWatermark(blob)
 		},
 		{ b64: toB64(buffer), mime }
@@ -96,8 +96,8 @@ test('全自动化：页面输入 → 截图 → 解码', async () => {
 
 			// 无字区：页面顶部、面板上方的空白条（纯水印遮罩）。
 			// 注意：需整幅宽度（与画布扫描顺序对齐），否则逐行扫过的字节流出现“空洞”而破坏周期。
-			const W = await page.evaluate(() => document.querySelector('canvas[data-watermark]').width)
-			const strip = await page.screenshot({ clip: { x: 0, y: 2, width: W, height: 30 } })
+			const width = await page.evaluate(() => document.querySelector('canvas[data-watermark]').width)
+			const strip = await page.screenshot({ clip: { x: 0, y: 2, width, height: 30 } })
 			assert.equal(await decodeBuffer(page, strip, 'image/png'), text, `无字区还原 "${text}"`)
 		} finally {
 			await page.close()
@@ -127,16 +127,16 @@ test('边界：空水印内容应解码为空，且不报错', async () => {
  * @returns {() => number} 随机函数
  */
 function mulberry32(seed) {
-	let a = seed >>> 0
+	let state = seed >>> 0
 	/**
 	 * 生成随机数。
 	 * @returns {number} 随机数
 	 */
 	return () => {
-		a |= 0; a = (a + 0x6d2b79f5) | 0
-		let t = Math.imul(a ^ (a >>> 15), 1 | a)
-		t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
-		return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+		state |= 0; state = (state + 0x6d2b79f5) | 0
+		let x = Math.imul(state ^ (state >>> 15), 1 | state)
+		x = (x + Math.imul(x ^ (x >>> 7), 61 | x)) ^ x
+		return ((x ^ (x >>> 14)) >>> 0) / 4294967296
 	}
 }
 
@@ -147,27 +147,27 @@ function mulberry32(seed) {
  * @returns {string} SVG 字符串
  */
 function randomBusySVG(seed) {
-	const rnd = mulberry32(seed)
+	const random = mulberry32(seed)
 	/**
 	 * 生成随机十六进制颜色。
 	 * @returns {string} 颜色
 	 */
 	const hex = () => {
-		const c = Math.floor(rnd() * 0xffffff).toString(16).padStart(6, '0')
-		return '#' + c
+		const color = Math.floor(random() * 0xffffff).toString(16).padStart(6, '0')
+		return '#' + color
 	}
 	const shapes = []
-	const nShapes = 8 + Math.floor(rnd() * 6)
-	for (let i = 0; i < nShapes; i++) {
-		const cx = Math.floor(rnd() * 900), cy = Math.floor(rnd() * 700)
-		const rr = 30 + Math.floor(rnd() * 140)
+	const nShapes = 8 + Math.floor(random() * 6)
+	for (let shapeIndex = 0; shapeIndex < nShapes; shapeIndex++) {
+		const cx = Math.floor(random() * 900), cy = Math.floor(random() * 700)
+		const radius = 30 + Math.floor(random() * 140)
 		shapes.push(
-			`<circle cx="${cx}" cy="${cy}" r="${rr}" fill="${hex()}" opacity="${(0.4 + rnd() * 0.6).toFixed(2)}"/>`,
-			`<rect x="${Math.floor(rnd() * 600)}" y="${Math.floor(rnd() * 500)}" width="${60 + Math.floor(rnd() * 200)}" height="${60 + Math.floor(rnd() * 160)}" fill="${hex()}" opacity="${(0.3 + rnd() * 0.7).toFixed(2)}" transform="rotate(${Math.floor(rnd() * 90)} ${cx} ${cy})"/>`
+			`<circle cx="${cx}" cy="${cy}" r="${radius}" fill="${hex()}" opacity="${(0.4 + random() * 0.6).toFixed(2)}"/>`,
+			`<rect x="${Math.floor(random() * 600)}" y="${Math.floor(random() * 500)}" width="${60 + Math.floor(random() * 200)}" height="${60 + Math.floor(random() * 160)}" fill="${hex()}" opacity="${(0.3 + random() * 0.7).toFixed(2)}" transform="rotate(${Math.floor(random() * 90)} ${cx} ${cy})"/>`
 		)
 	}
 	return `<svg xmlns="http://www.w3.org/2000/svg" width="900" height="700">
-<defs><filter id="n${seed}"><feTurbulence type="fractalNoise" baseFrequency="${(0.008 + rnd() * 0.03).toFixed(3)}" numOctaves="4" seed="${seed}"/><feColorMatrix type="saturate" values="2.4"/></filter></defs>
+<defs><filter id="n${seed}"><feTurbulence type="fractalNoise" baseFrequency="${(0.008 + random() * 0.03).toFixed(3)}" numOctaves="4" seed="${seed}"/><feColorMatrix type="saturate" values="2.4"/></filter></defs>
 <rect width="900" height="700" fill="${hex()}"/><rect width="900" height="700" filter="url(#n${seed})"/>
 ${shapes.join('\n')}
 <text x="40" y="660" font-size="110" fill="#fff" font-family="sans-serif">花里胡哨 ${seed}</text>
@@ -191,29 +191,30 @@ test('深色内容不被抬亮：黑块叠加遮罩后仍保持深色', async ()
 		await gotoPage(page)
 		await page.locator('#input').fill('dark test')
 		await page.evaluate(() => {
-			const d = document.createElement('div')
-			d.id = 'black-box'
-			d.style.cssText = 'position:fixed;left:0;top:0;width:200px;height:200px;background:#000;z-index:1;'
-			document.body.appendChild(d)
+			const div = document.createElement('div')
+			div.id = 'black-box'
+			div.style.cssText = 'position:fixed;left:0;top:0;width:200px;height:200px;background:#000;z-index:1;'
+			document.body.appendChild(div)
 		})
 		await page.waitForTimeout(200)
 
 		// 对黑块区域截图（合成后的实际像素），回传页面读平均亮度
 		const shot = await page.screenshot({ clip: { x: 0, y: 0, width: 200, height: 200 } })
 		const gray = await page.evaluate(async (b64) => {
-			const bin = atob(b64)
-			const u = new Uint8Array(bin.length)
-			for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i)
-			const blob = new Blob([u], { type: 'image/png' })
+			const binary = atob(b64)
+			const bytes = new Uint8Array(binary.length)
+			for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index)
+			const blob = new Blob([bytes], { type: 'image/png' })
 			const bmp = await createImageBitmap(blob)
-			const c = document.createElement('canvas')
-			c.width = bmp.width; c.height = bmp.height
-			const ctx = c.getContext('2d')
-			ctx.drawImage(bmp, 0, 0)
-			const d = ctx.getImageData(0, 0, c.width, c.height).data
-			let s = 0
-			for (let i = 0; i < d.length; i += 4) s += 0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2]
-			return s / (c.width * c.height)
+			const { width, height } = bmp
+			const canvas = document.createElement('canvas')
+			canvas.width = width; canvas.height = height
+			const context = canvas.getContext('2d')
+			context.drawImage(bmp, 0, 0)
+			const { data } = context.getImageData(0, 0, width, height)
+			let brightness = 0
+			for (let index = 0; index < data.length; index += 4) brightness += 0.2126 * data[index] + 0.7152 * data[index + 1] + 0.0722 * data[index + 2]
+			return brightness / (width * height)
 		}, shot.toString('base64'))
 
 		// 黑块中心亮度应显著低于 40（旧参数 α=0.25 会把 #000 抬到 ≈61，被判为“变灰”）
@@ -234,10 +235,10 @@ test('深色内容不被抬亮：黑块叠加遮罩后仍保持深色', async ()
 async function injectBusyContent(page, seed, frac) {
 	const src = busyDataUri(seed)
 	await page.evaluate(({ src, frac }) => {
-		const d = document.createElement('div')
-		d.id = 'busy-content'
-		d.style.cssText = `position:fixed;left:0;right:0;bottom:0;height:${frac * 100}%;z-index:1;background-image:url("${src}");background-size:cover;`
-		document.body.appendChild(d)
+		const div = document.createElement('div')
+		div.id = 'busy-content'
+		div.style.cssText = `position:fixed;left:0;right:0;bottom:0;height:${frac * 100}%;z-index:1;background-image:url("${src}");background-size:cover;`
+		document.body.appendChild(div)
 	}, { src, frac })
 }
 
@@ -250,10 +251,10 @@ test('从页面任意位置 300×300 裁剪后仍可解码', async () => {
 			await page.waitForTimeout(200)
 
 			// 取页面中下部、含面板文字的区域，模拟用户随手框选的 300×300 局部图
-			const W = await page.evaluate(() => document.querySelector('canvas[data-watermark]').width)
-			const H = await page.evaluate(() => document.querySelector('canvas[data-watermark]').height)
-			const x = Math.floor(W * 0.3)
-			const y = Math.floor(H * 0.4)
+			const width = await page.evaluate(() => document.querySelector('canvas[data-watermark]').width)
+			const height = await page.evaluate(() => document.querySelector('canvas[data-watermark]').height)
+			const x = Math.floor(width * 0.3)
+			const y = Math.floor(height * 0.4)
 			const shot = await page.screenshot({ clip: { x, y, width: 300, height: 300 } })
 			assert.equal(await decodeBuffer(page, shot, 'image/png'), text, `任意裁剪 300×300 还原 "${text}"`)
 		} finally {
@@ -275,11 +276,12 @@ test('颜色偏转：遮罩整体为中性灰，平均下来无颜色偏转（R�
 		// 肉眼不可见；因此这里容忍 Δ 尺度的偏置（<30），只拦截真正的整体色偏（如整体偏红/偏蓝）。
 		const { r, g, b } = await page.evaluate(() => {
 			const cv = document.querySelector('canvas[data-watermark]')
-			const d = cv.getContext('2d').getImageData(0, 0, cv.width, cv.height).data
-			let sr = 0, sg = 0, sb = 0
-			const n = cv.width * cv.height
-			for (let i = 0; i < d.length; i += 4) { sr += d[i]; sg += d[i + 1]; sb += d[i + 2] }
-			return { r: sr / n, g: sg / n, b: sb / n }
+			const { width, height } = cv
+			const { data } = cv.getContext('2d').getImageData(0, 0, width, height)
+			let sumR = 0, sumG = 0, sumB = 0
+			const pixelCount = width * height
+			for (let index = 0; index < data.length; index += 4) { sumR += data[index]; sumG += data[index + 1]; sumB += data[index + 2] }
+			return { r: sumR / pixelCount, g: sumG / pixelCount, b: sumB / pixelCount }
 		})
 
 		assert.ok(Math.abs(r - g) < 30.0, `遮罩 R 与 G 偏差 ${Math.abs(r - g).toFixed(2)} 应 < 30.0`)
@@ -329,28 +331,29 @@ test('花里胡哨图上遮罩仍可解码（随机 SVG 内容，含 JPEG 压缩
 async function padAndDecode(page, shot, pad) {
 	const b64 = shot.toString('base64')
 	return await page.evaluate(async ({ b64, pad }) => {
-		const bin = atob(b64)
-		const u = new Uint8Array(bin.length)
-		for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i)
-		const blob = new Blob([u], { type: 'image/png' })
+		const binary = atob(b64)
+		const bytes = new Uint8Array(binary.length)
+		for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index)
+		const blob = new Blob([bytes], { type: 'image/png' })
 		const bmp = await createImageBitmap(blob)
-		const W = bmp.width + pad.left + pad.right
-		const H = bmp.height + pad.top + pad.bottom
-		const c = document.createElement('canvas')
-		c.width = W; c.height = H
-		const ctx = c.getContext('2d', { willReadFrequently: true })
+		const { left, right, top, bottom, topColor, bottomColor, leftColor, rightColor } = pad
+		const width = bmp.width + left + right
+		const height = bmp.height + top + bottom
+		const canvas = document.createElement('canvas')
+		canvas.width = width; canvas.height = height
+		const context = canvas.getContext('2d', { willReadFrequently: true })
 		// 先填对应颜色的四条边
-		ctx.fillStyle = pad.topColor
-		ctx.fillRect(0, 0, W, pad.top)
-		ctx.fillStyle = pad.bottomColor
-		ctx.fillRect(0, H - pad.bottom, W, pad.bottom)
-		ctx.fillStyle = pad.leftColor
-		ctx.fillRect(0, pad.top, pad.left, H - pad.top - pad.bottom)
-		ctx.fillStyle = pad.rightColor
-		ctx.fillRect(W - pad.right, pad.top, pad.right, H - pad.top - pad.bottom)
+		context.fillStyle = topColor
+		context.fillRect(0, 0, width, top)
+		context.fillStyle = bottomColor
+		context.fillRect(0, height - bottom, width, bottom)
+		context.fillStyle = leftColor
+		context.fillRect(0, top, left, height - top - bottom)
+		context.fillStyle = rightColor
+		context.fillRect(width - right, top, right, height - top - bottom)
 		// 中间贴原图
-		ctx.drawImage(bmp, pad.left, pad.top)
-		const outBlob = await new Promise((res) => c.toBlob(res, 'image/png'))
+		context.drawImage(bmp, left, top)
+		const outBlob = await new Promise((res) => canvas.toBlob(res, 'image/png'))
 		return await window.watermark.decodeWatermark(outBlob)
 	}, { b64, pad })
 }
@@ -410,44 +413,45 @@ test('纯色页面背景（黄/黑/粉）仍可解码', async () => {
 async function pasteOnDesktopAndDecode(page, shot, seed) {
 	const b64 = shot.toString('base64')
 	return await page.evaluate(async ({ b64, seed }) => {
-		const bin = atob(b64)
-		const u = new Uint8Array(bin.length)
-		for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i)
-		const blob = new Blob([u], { type: 'image/png' })
+		const binary = atob(b64)
+		const bytes = new Uint8Array(binary.length)
+		for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index)
+		const blob = new Blob([bytes], { type: 'image/png' })
 		const bmp = await createImageBitmap(blob)
-		const pad = bmp.width * 2, padV = bmp.height
-		const W = bmp.width + pad * 2, H = bmp.height + padV * 2
-		const c = document.createElement('canvas')
-		c.width = W; c.height = H
-		const ctx = c.getContext('2d', { willReadFrequently: true })
+		const { width: bmpWidth, height: bmpHeight } = bmp
+		const padX = bmpWidth * 2, padY = bmpHeight
+		const width = bmpWidth + padX * 2, height = bmpHeight + padY * 2
+		const canvas = document.createElement('canvas')
+		canvas.width = width; canvas.height = height
+		const context = canvas.getContext('2d', { willReadFrequently: true })
 		// 混乱桌面：用随机彩色马赛克铺满整个画布（高饱和，被中性掩码排除），
 		// 再叠少量中性灰/黑白块（中性但非周期，考验周期一致性分离）。
-		let a = seed >>> 0
+		let state = seed >>> 0
 		/**
 		 * 生成随机数。
 		 * @returns {number} 随机数
 		 */
-		const rnd = () => { a |= 0; a = (a + 0x6d2b79f5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296 }
+		const random = () => { state |= 0; state = (state + 0x6d2b79f5) | 0; let x = Math.imul(state ^ (state >>> 15), 1 | state); x = (x + Math.imul(x ^ (x >>> 7), 61 | x)) ^ x; return ((x ^ (x >>> 14)) >>> 0) / 4294967296 }
 		/**
 		 * 生成随机十六进制颜色
 		 * @returns {string} 颜色值
 		 */
-		const hex = () => '#' + Math.floor(rnd() * 0xffffff).toString(16).padStart(6, '0')
-		for (let y = 0; y < H; y += 96)
-			for (let x = 0; x < W; x += 96) {
-				ctx.fillStyle = rnd() < 0.2 ? `rgb(${Math.floor(rnd() * 256)},${Math.floor(rnd() * 256)},${Math.floor(rnd() * 256)})` : hex()
-				ctx.fillRect(x, y, 96, 96)
+		const hex = () => '#' + Math.floor(random() * 0xffffff).toString(16).padStart(6, '0')
+		for (let y = 0; y < height; y += 96)
+			for (let x = 0; x < width; x += 96) {
+				context.fillStyle = random() < 0.2 ? `rgb(${Math.floor(random() * 256)},${Math.floor(random() * 256)},${Math.floor(random() * 256)})` : hex()
+				context.fillRect(x, y, 96, 96)
 			}
 		// 铺满后再随机叠中性灰/黑白块（制造中性但非周期的内容）
-		for (let i = 0; i < 300; i++) {
-			const x = Math.floor(rnd() * W), y = Math.floor(rnd() * H)
-			const w = 30 + Math.floor(rnd() * 200), h = 30 + Math.floor(rnd() * 200)
-			ctx.fillStyle = `rgb(${Math.floor(rnd() * 256)},${Math.floor(rnd() * 256)},${Math.floor(rnd() * 256)})`
-			ctx.fillRect(x, y, w, h)
+		for (let blockIndex = 0; blockIndex < 300; blockIndex++) {
+			const x = Math.floor(random() * width), y = Math.floor(random() * height)
+			const blockWidth = 30 + Math.floor(random() * 200), blockHeight = 30 + Math.floor(random() * 200)
+			context.fillStyle = `rgb(${Math.floor(random() * 256)},${Math.floor(random() * 256)},${Math.floor(random() * 256)})`
+			context.fillRect(x, y, blockWidth, blockHeight)
 		}
 		// 中间 1:1 贴浏览器截图
-		ctx.drawImage(bmp, pad, padV)
-		const outBlob = await new Promise((res) => c.toBlob(res, 'image/png'))
+		context.drawImage(bmp, padX, padY)
+		const outBlob = await new Promise((res) => canvas.toBlob(res, 'image/png'))
 		return await window.watermark.decodeWatermark(outBlob)
 	}, { b64, seed })
 }
@@ -475,7 +479,7 @@ test('整屏混乱桌面、浏览器仅占一小块仍可解码', async () => {
 // 顶部加一条「非均匀」浏览器工具栏（深色渐变+文字），它不是纯色均匀条，旧 autoCrop 裁不掉，
 // 靠逐像素周期一致性把它自动忽略。
 test('顶部非均匀浏览器工具栏仍可解码', async () => {
-	const text = SAMPLES[0]
+	const [text] = SAMPLES
 	const page = await browser.newPage()
 	try {
 		await gotoPage(page)
@@ -505,9 +509,9 @@ test('局部裁剪再加黑白边框仍可解码', async () => {
 			await gotoPage(page)
 			await page.locator('#input').fill(text)
 			await page.waitForTimeout(200)
-			const W = await page.evaluate(() => document.querySelector('canvas[data-watermark]').width)
-			const H = await page.evaluate(() => document.querySelector('canvas[data-watermark]').height)
-			const x = Math.floor(W * 0.2), y = Math.floor(H * 0.3)
+			const width = await page.evaluate(() => document.querySelector('canvas[data-watermark]').width)
+			const height = await page.evaluate(() => document.querySelector('canvas[data-watermark]').height)
+			const x = Math.floor(width * 0.2), y = Math.floor(height * 0.3)
 			const shot = await page.screenshot({ clip: { x, y, width: 400, height: 400 } })
 			const decoded = await padAndDecode(page, shot, pad)
 			assert.equal(decoded, text, `局部+边框还原 "${text}"`)
@@ -531,19 +535,20 @@ test('局部裁剪再加黑白边框仍可解码', async () => {
 async function tamperAndDetail(page, shot, x, y, w, h) {
 	const b64 = shot.toString('base64')
 	return await page.evaluate(async ({ b64, x, y, w, h }) => {
-		const bin = atob(b64)
-		const u = new Uint8Array(bin.length)
-		for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i)
-		const blob = new Blob([u], { type: 'image/png' })
+		const binary = atob(b64)
+		const bytes = new Uint8Array(binary.length)
+		for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index)
+		const blob = new Blob([bytes], { type: 'image/png' })
 		const bmp = await createImageBitmap(blob)
-		const c = document.createElement('canvas')
-		c.width = bmp.width; c.height = bmp.height
-		const ctx = c.getContext('2d', { willReadFrequently: true })
-		ctx.drawImage(bmp, 0, 0)
+		const { width, height } = bmp
+		const canvas = document.createElement('canvas')
+		canvas.width = width; canvas.height = height
+		const context = canvas.getContext('2d', { willReadFrequently: true })
+		context.drawImage(bmp, 0, 0)
 		// 用不透明中性灰覆盖，抹掉该处的水印显微扰动（模拟 P 图）
-		ctx.fillStyle = 'rgb(128,128,128)'
-		ctx.fillRect(x, y, w, h)
-		const outBlob = await new Promise((res) => c.toBlob(res, 'image/png'))
+		context.fillStyle = 'rgb(128,128,128)'
+		context.fillRect(x, y, w, h)
+		const outBlob = await new Promise((res) => canvas.toBlob(res, 'image/png'))
 		return await window.watermark.decodeWatermarkDetail(outBlob)
 	}, { b64, x, y, w, h })
 }
@@ -551,36 +556,37 @@ async function tamperAndDetail(page, shot, x, y, w, h) {
 // 验证「被修改部位」检测：在纯水印空白带上盖一块中性灰，解码应仍成功，
 // 且损坏掩码应大面积覆盖被篡改矩形、而对未篡改的空白带几乎不误报。
 test('修改检测：篡改区域被掩码高亮，未篡改区域不误报', async () => {
-	const text = SAMPLES[0]
+	const [text] = SAMPLES
 	const page = await browser.newPage()
 	try {
 		await gotoPage(page)
 		await page.locator('#input').fill(text)
 		await page.waitForTimeout(200)
-		const W = await page.evaluate(() => document.querySelector('canvas[data-watermark]').width)
+		const width = await page.evaluate(() => document.querySelector('canvas[data-watermark]').width)
 		const shot = await page.screenshot({ fullPage: true })
 		// 顶部 2..18 是纯水印空白带（无页面内容，见「全自动化」测试）
-		const t = { x: 220, y: 2, w: 160, h: 16 } // 篡改区
-		const c = { x: 620, y: 2, w: 160, h: 16 } // 干净对照区
-		assert.ok(t.x + t.w < W && c.x + c.w < W, `画布宽度 ${W} 需容纳测试区域`)
-		const detail = await tamperAndDetail(page, shot, t.x, t.y, t.w, t.h)
+		const tampered = { x: 220, y: 2, w: 160, h: 16 } // 篡改区
+		const clean = { x: 620, y: 2, w: 160, h: 16 } // 干净对照区
+		assert.ok(tampered.x + tampered.w < width && clean.x + clean.w < width, `画布宽度 ${width} 需容纳测试区域`)
+		const detail = await tamperAndDetail(page, shot, tampered.x, tampered.y, tampered.w, tampered.h)
 		assert.equal(detail.text, text, '篡改后仍能解码出水印')
 		assert.ok(detail.mask, '应生成损坏掩码')
 		/**
 		 * 计算区域内的平均损坏置信度（0..1）。
-		 * @param {object} r - 区域
+		 * @param {object} region - 区域
 		 * @returns {number} 平均置信度
 		 */
-		const cover = (r) => {
-			let s = 0, n = 0
-			for (let yy = r.y; yy < r.y + r.h; yy++)
-				for (let xx = r.x; xx < r.x + r.w; xx++) { n++; s += detail.mask[yy * detail.width + xx] }
-			return n ? s / n : 0
+		const cover = (region) => {
+			const { x, y, w, h } = region
+			let sum = 0, count = 0
+			for (let row = y; row < y + h; row++)
+				for (let col = x; col < x + w; col++) { count++; sum += detail.mask[row * detail.width + col] }
+			return count ? sum / count : 0
 		}
-		const tCover = cover(t)
-		const cCover = cover(c)
-		assert.ok(tCover > 0.3, `篡改区平均置信度 ${tCover.toFixed(2)} 应 > 0.3`)
-		assert.ok(cCover < 0.1, `干净区平均置信度 ${cCover.toFixed(2)} 应 < 0.1`)
+		const tamperedCover = cover(tampered)
+		const cleanCover = cover(clean)
+		assert.ok(tamperedCover > 0.3, `篡改区平均置信度 ${tamperedCover.toFixed(2)} 应 > 0.3`)
+		assert.ok(cleanCover < 0.1, `干净区平均置信度 ${cleanCover.toFixed(2)} 应 < 0.1`)
 	} finally {
 		await page.close()
 	}

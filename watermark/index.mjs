@@ -10,10 +10,8 @@ import { MAGIC, MAGIC_BITS, packetPeriodPixels, buildWhitenMask, DELTA, flagPos,
 async function deflateRaw(bytes) {
 	if (typeof CompressionStream === 'undefined') return null
 	try {
-		const cs = new CompressionStream('deflate-raw')
-		const stream = new Blob([bytes]).stream().pipeThrough(cs)
-		const ab = await new Response(stream).arrayBuffer()
-		return new Uint8Array(ab)
+		const stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream('deflate-raw'))
+		return new Uint8Array(await new Response(stream).arrayBuffer())
 	} catch {
 		return null
 	}
@@ -79,20 +77,20 @@ async function buildPacket(text) {
 	const P = packetPeriodPixels(payload.length)
 	const paddedBits = P * 3
 	const packet = new Uint8Array(Math.ceil(paddedBits / 8))
-	const dv = new DataView(packet.buffer)
-	dv.setUint32(0, MAGIC)
-	dv.setUint32(4, payload.length)
+	const dataView = new DataView(packet.buffer)
+	dataView.setUint32(0, MAGIC)
+	dataView.setUint32(4, payload.length)
 	packet.set(payload, MAGIC_BITS / 8)
 	// FLAG 位于尾部：bitIndex = 64+8*len
-	const fp = flagPos(payload.length)
-	if (flag) packet[fp >> 3] |= 1 << (7 - (fp & 7))
+	const flagPosition = flagPos(payload.length)
+	if (flag) packet[flagPosition >> 3] |= 1 << (7 - (flagPosition & 7))
 	const whiten = buildWhitenMask(paddedBits)
 	// offset[bitIndex] = 该位写入后相对 base 的有符号偏移（-Δ 或 +Δ），bitIndex 覆盖 paddedBits。
 	// 白化使 ±Δ 各约 50%，逐通道平均偏移≈0 → 亮度净和为零，不产生灰蒙/颜色偏转。
 	const offset = new Int8Array(paddedBits)
-	for (let bi = 0; bi < paddedBits; bi++) {
-		const bit = (packet[bi >> 3] >> (7 - (bi & 7))) & 1
-		offset[bi] = bit ^ whiten[bi] ? DELTA : -DELTA
+	for (let bitIndex = 0; bitIndex < paddedBits; bitIndex++) {
+		const bit = (packet[bitIndex >> 3] >> (7 - (bitIndex & 7))) & 1
+		offset[bitIndex] = bit ^ whiten[bitIndex] ? DELTA : -DELTA
 	}
 	return { P, offset }
 }
@@ -104,16 +102,15 @@ async function buildPacket(text) {
  * @returns {number} 灰度值
  */
 function sampleBackgroundGray() {
-	let chosen = { r: 245, g: 245, b: 245 }
-	for (let node = document.body || document.documentElement, i = 0; i < 3 && node; i++, node = node.parentElement) {
-		const bg = getComputedStyle(node).backgroundColor
-		const m = bg.match(/rgba?\((\d+)[\s,]+(\d+)[\s,]+(\d+)/)
-		if (!m) continue
-		const alphaMatch = bg.match(/rgba?\([^)]*,[\s,]*([\d.]+)\)/)
-		const a = alphaMatch ? parseFloat(alphaMatch[1]) : 1
-		if (a > 0.1) { chosen = { r: +m[1], g: +m[2], b: +m[3] }; break }
+	let chosen = { red: 245, green: 245, blue: 245 }
+	for (let node = document.body || document.documentElement, step = 0; step < 3 && node; step++, node = node.parentElement) {
+		const { backgroundColor } = getComputedStyle(node)
+		const [, red, green, blue] = backgroundColor.match(/rgba?\((\d+)[\s,]+(\d+)[\s,]+(\d+)/) ?? []
+		if (!red) continue
+		const [, alpha = 1] = backgroundColor.match(/rgba?\([^)]*,[\s,]*([\d.]+)\)/) ?? []
+		if (+alpha > 0.1) { chosen = { red: +red, green: +green, blue: +blue }; break }
 	}
-	return Math.round(0.2126 * chosen.r + 0.587 * chosen.g + 0.114 * chosen.b)
+	return Math.round(0.2126 * chosen.red + 0.587 * chosen.green + 0.114 * chosen.blue)
 }
 
 // 每个像素周期构建成一张宽=P 的图块；图块在二维平铺后能精确复现整个扫描线周期场。
@@ -132,33 +129,33 @@ function sampleBackgroundGray() {
 function buildTile(P, W, offset, base) {
 	const B = BLOCK
 	const STEP = 1
-	const Ws = Math.floor(W / B) // 超像素宽度
-	const Th = Math.max(1, P / gcd(P, Ws + STEP))
+	const superWidth = Math.floor(W / B) // 超像素宽度
+	const tileHeight = Math.max(1, P / gcd(P, superWidth + STEP))
 	const tile = document.createElement('canvas')
 	tile.width = P * B
-	tile.height = Th * B
-	const tctx = tile.getContext('2d', { willReadFrequently: true })
-	const img = tctx.createImageData(P * B, Th * B)
-	const d = img.data
-	for (let sy = 0; sy < Th; sy++) {
-		const rowShift = (sy * (Ws + STEP)) % P // 该超像素行起始位
-		for (let sx = 0; sx < P; sx++) {
-			const bitIndex = (rowShift + sx) % P // 该超像素起始位
-			const bi = bitIndex * 3
-			const R = base + offset[bi]
-			const G = base + offset[bi + 1]
-			const Bl = base + offset[bi + 2]
+	tile.height = tileHeight * B
+	const tileContext = tile.getContext('2d', { willReadFrequently: true })
+	const imageData = tileContext.createImageData(P * B, tileHeight * B)
+	const { data } = imageData
+	for (let superY = 0; superY < tileHeight; superY++) {
+		const rowShift = (superY * (superWidth + STEP)) % P // 该超像素行起始位
+		for (let superX = 0; superX < P; superX++) {
+			const bitIndex = (rowShift + superX) % P // 该超像素起始位
+			const bitOffset = bitIndex * 3
+			const red = base + offset[bitOffset]
+			const green = base + offset[bitOffset + 1]
+			const blue = base + offset[bitOffset + 2]
 			for (let dy = 0; dy < B; dy++)
 				for (let dx = 0; dx < B; dx++) {
-					const idx = ((sy * B + dy) * (P * B) + (sx * B + dx)) * 4
-					d[idx] = R
-					d[idx + 1] = G
-					d[idx + 2] = Bl
-					d[idx + 3] = 255
+					const pixelOffset = ((superY * B + dy) * (P * B) + (superX * B + dx)) * 4
+					data[pixelOffset] = red
+					data[pixelOffset + 1] = green
+					data[pixelOffset + 2] = blue
+					data[pixelOffset + 3] = 255
 				}
 		}
 	}
-	tctx.putImageData(img, 0, 0)
+	tileContext.putImageData(imageData, 0, 0)
 	return tile
 }
 
@@ -168,16 +165,16 @@ function buildTile(P, W, offset, base) {
  */
 async function renderOverlay() {
 	const canvas = ensureOverlay()
-	const dpr = window.devicePixelRatio || 1
-	const doc = document.documentElement
-	// 设备像素尺寸必须与 CSS 显示尺寸严格一致（devicePx / cssPx === dpr），
+	const { devicePixelRatio = 1 } = window
+	const { documentElement } = document
+	// 设备像素尺寸必须与 CSS 显示尺寸严格一致（devicePx / cssPx === devicePixelRatio），
 	// 否则浏览器会对其做亚像素重采样（插值），把逐像素的 ±Δ 显微噪点抹糊，导致截图后无法解码。
-	const width = Math.max(1, Math.round(Math.max(doc.scrollWidth, doc.offsetWidth, window.innerWidth) * dpr))
-	const height = Math.max(1, Math.round(Math.max(doc.scrollHeight, doc.offsetHeight, window.innerHeight) * dpr))
+	const width = Math.max(1, Math.round(Math.max(documentElement.scrollWidth, documentElement.offsetWidth, window.innerWidth) * devicePixelRatio))
+	const height = Math.max(1, Math.round(Math.max(documentElement.scrollHeight, documentElement.offsetHeight, window.innerHeight) * devicePixelRatio))
 	if (canvas.width !== width) canvas.width = width
 	if (canvas.height !== height) canvas.height = height
-	canvas.style.width = (width / dpr) + 'px'
-	canvas.style.height = (height / dpr) + 'px'
+	canvas.style.width = (width / devicePixelRatio) + 'px'
+	canvas.style.height = (height / devicePixelRatio) + 'px'
 
 	const context = canvas.getContext('2d', { willReadFrequently: true })
 	const { P, offset } = await buildPacket(currentText)

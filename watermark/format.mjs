@@ -60,21 +60,21 @@ export const packetPeriodPixels = (len) => Math.ceil(packetPeriodBits(len) / 3)
 // 即“载荷取模负载在可复现随机噪声上”以消除规律图案。改协议时编解码端须一致。
 /**
  * 生成确定性白化掩码。
- * @param {number} nbits - 需要掩码位数
+ * @param {number} bitCount - 需要掩码位数
  * @returns {Uint8Array} 白化掩码
  */
-export function buildWhitenMask(nbits) {
-	const mask = new Uint8Array(nbits)
-	// 基于 bitIndex 的确定性哈希：SplitMix32 变体，种子固定，保证同一 nbits 下可复现
+export function buildWhitenMask(bitCount) {
+	const mask = new Uint8Array(bitCount)
+	// 基于 bitIndex 的确定性哈希：SplitMix32 变体，种子固定，保证同一 bitCount 下可复现
 	// 种子经离线优选 (0x4ed523e1) 使短周期 P=30/38/46 等按 mod3 分通道时仍接近 50/50
 	// 对 P=30 可达严格 15/30 平衡，消除 len%3==0 时的系统性偏色
 	const SEED = 0x4ed523e1
-	for (let i = 0; i < nbits; i++) {
-		let h = Math.imul(i ^ SEED, 0x9e3779b1)
-		h = Math.imul(h ^ (h >>> 16), 0x85ebca6b)
-		h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35)
-		h ^= h >>> 16
-		mask[i] = h & 1
+	for (let bitIndex = 0; bitIndex < bitCount; bitIndex++) {
+		let hash = Math.imul(bitIndex ^ SEED, 0x9e3779b1)
+		hash = Math.imul(hash ^ (hash >>> 16), 0x85ebca6b)
+		hash = Math.imul(hash ^ (hash >>> 13), 0xc2b2ae35)
+		hash ^= hash >>> 16
+		mask[bitIndex] = hash & 1
 	}
 	return mask
 }
