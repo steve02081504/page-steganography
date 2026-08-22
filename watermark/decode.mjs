@@ -1,4 +1,4 @@
-import { MAGIC, packetPeriodPixels, buildWhitenMask, flagPos } from './format.mjs'
+import { MAGIC, packetPeriodPixels, buildWhitenMask, flagPos, BLOCK } from './format.mjs'
 
 /**
  * 使用 deflate-raw 解压字节。
@@ -484,14 +484,99 @@ async function decodeWithMask(px, width, total, valid) {
 	return null
 }
 
+// 块均值嵌入：把图像按 B×B 块取平均，降采样为「超像素」网格，每个超像素仍携带 3 bit。
+// 平均后每像素噪声按块面积降低（σ→σ/B），使 ±Δ×α 两个信号峰在有损压缩（如 Telegram
+// 重编码）后仍可分离开，而每像素振幅不变。裁剪/加边框会打乱块网格对齐，故按块内方差
+// 搜索对齐偏移 (ox,oy)：对齐正确时块内部均匀（低方差），错位时块内混入 ±Δ（高方差）。
 /**
- * 从像素数据内部解码（全自适应），返回细节或 null。
- * @param {Uint8ClampedArray} px - 像素数据
- * @param {number} width - 宽度
- * @param {number} height - 高度
+ * 把图像按 B×B 块取平均降采样为超像素网格。
+ * @param {Uint8ClampedArray} px - 原始像素
+ * @param {number} width - 原始宽度
+ * @param {number} height - 原始高度
+ * @param {number} B - 块边长
+ * @param {number} ox - 块原点水平偏移
+ * @param {number} oy - 块原点垂直偏移
+ * @returns {{data:Uint8ClampedArray,width:number,height:number}} 超像素网格
+ */
+function downsample(px, width, height, B, ox, oy) {
+	const Ws = Math.floor((width - ox) / B)
+	const Hs = Math.floor((height - oy) / B)
+	const out = new Uint8ClampedArray(Ws * Hs * 4)
+	const sum = new Int32Array(Ws * Hs * 3)
+	const cnt = new Int32Array(Ws * Hs)
+	for (let y = oy; y < height; y++) {
+		const sy = (y - oy) / B | 0
+		if (sy >= Hs) continue
+		for (let x = ox; x < width; x++) {
+			const sx = (x - ox) / B | 0
+			if (sx >= Ws) continue
+			const o = (y * width + x) * 4
+			const g = (sy * Ws + sx) * 3
+			sum[g] += px[o]; sum[g + 1] += px[o + 1]; sum[g + 2] += px[o + 2]
+			cnt[sy * Ws + sx]++
+		}
+	}
+	for (let s = 0; s < Ws * Hs; s++) {
+		const n = cnt[s] || 1
+		const g = s * 4, c = s * 3
+		out[g] = sum[c] / n; out[g + 1] = sum[c + 1] / n; out[g + 2] = sum[c + 2] / n
+		out[g + 3] = 255
+	}
+	return { data: out, width: Ws, height: Hs }
+}
+
+/**
+ * 计算某个块对齐偏移的「块内方差」得分：对齐正确时块内部均匀（方差小），错位时块内
+ * 混入 ±Δ 两种符号（方差大）。只统计近中性像素（彩色内容像素本身方差大、与对齐无关）。
+ * 分数越低越可能是对齐正确的偏移。
+ * @param {Uint8ClampedArray} px - 原始像素
+ * @param {number} width - 原始宽度
+ * @param {number} height - 原始高度
+ * @param {number} B - 块边长
+ * @param {number} ox - 块原点水平偏移
+ * @param {number} oy - 块原点垂直偏移
+ * @returns {number} 块内方差得分
+ */
+function blockAlignmentScore(px, width, height, B, ox, oy) {
+	const Ws = Math.floor((width - ox) / B)
+	const Hs = Math.floor((height - oy) / B)
+	if (Ws < 2 || Hs < 2) return Infinity
+	let varSum = 0, blocks = 0
+	for (let by = 0; by < Hs; by++)
+		for (let bx = 0; bx < Ws; bx++) {
+			const base = (by * B + oy) * width + (bx * B + ox)
+			let sr = 0, sg = 0, sb = 0, cnt = 0
+			for (let dy = 0; dy < B; dy++)
+				for (let dx = 0; dx < B; dx++) {
+					const o = (base + dy * width + dx) * 4
+					const r = px[o], g = px[o + 1], b = px[o + 2]
+					if (Math.max(r, g, b) - Math.min(r, g, b) > CHROMA_THRESH) continue
+					sr += r; sg += g; sb += b; cnt++
+				}
+			if (cnt < 2) continue
+			const rm = sr / cnt, gm = sg / cnt, bm = sb / cnt
+			let v = 0
+			for (let dy = 0; dy < B; dy++)
+				for (let dx = 0; dx < B; dx++) {
+					const o = (base + dy * width + dx) * 4
+					const r = px[o], g = px[o + 1], b = px[o + 2]
+					if (Math.max(r, g, b) - Math.min(r, g, b) > CHROMA_THRESH) continue
+					v += (r - rm) * (r - rm) + (g - gm) * (g - gm) + (b - bm) * (b - bm)
+				}
+			varSum += v / cnt; blocks++
+		}
+	return blocks ? varSum / blocks : Infinity
+}
+
+/**
+ * 在一个（已降采样的）超像素网格上运行完整解码流程（阈值→周期→区域→行偏移→表决）。
+ * 全部自适应逻辑在此宽度/高度下工作。
+ * @param {Uint8ClampedArray} px - 超像素网格像素
+ * @param {number} width - 超像素宽度
+ * @param {number} height - 超像素高度
  * @returns {Promise<{P:number,r:number,phase:number,thresh:number[],bits:Uint8Array,text:string}|null>} 解码细节或 null
  */
-async function decodeDetailInternal(px, width, height) {
+async function decodeGridInternal(px, width, height) {
 	const total = px.length >> 2
 	if (total < 30) return null
 	const valid = buildValidMask(px, total)
@@ -518,6 +603,41 @@ async function decodeDetailInternal(px, width, height) {
 	if (res !== null) return res
 	// 区域解码失败则回退到工作掩码再试（防止误判区域过小/误杀）
 	if (region) return await decodeWithMask(px, width, total, active)
+	return null
+}
+
+/**
+ * 从像素数据内部解码（全自适应 + 块均值），返回细节或 null。
+ * 先按块内方差从低到高搜索块对齐偏移 (ox,oy)（B×B 种），对每个偏移降采样为超像素网格
+ * 再跑完整流程；对齐正确者方差最低、最先尝试，通常一次命中。裁剪/加边框产生的块错位
+ * 因此被自动纠正。
+ * @param {Uint8ClampedArray} px - 像素数据
+ * @param {number} width - 宽度
+ * @param {number} height - 高度
+ * @returns {Promise<{P:number,r:number,phase:number,thresh:number[],bits:Uint8Array,text:string,ox:number,oy:number}|null>} 解码细节或 null
+ */
+async function decodeDetailInternal(px, width, height) {
+	const total = px.length >> 2
+	if (total < 30) return null
+	const B = BLOCK
+	// B=1 即传统单像素嵌入（块内方差恒 0、降采样为恒等），直接跑完整流程即可，跳过
+	// 对齐打分与降采样这两趟 O(N) 遍历。
+	if (B === 1) {
+		const res = await decodeGridInternal(px, width, height)
+		if (res !== null) return { ...res, ox: 0, oy: 0 }
+		return null
+	}
+	// 块对齐偏移候选：按块内方差升序（对齐正确者优先），避免 B² 次全流程。
+	const offsets = []
+	for (let oy = 0; oy < B; oy++)
+		for (let ox = 0; ox < B; ox++)
+			offsets.push({ ox, oy, s: blockAlignmentScore(px, width, height, B, ox, oy) })
+	offsets.sort((a, b) => a.s - b.s)
+	for (const { ox, oy } of offsets) {
+		const grid = downsample(px, width, height, B, ox, oy)
+		const res = await decodeGridInternal(grid.data, grid.width, grid.height)
+		if (res !== null) return { ...res, ox, oy }
+	}
 	return null
 }
 
@@ -550,10 +670,12 @@ const SIGNAL_AMP = 4.8
  * @param {number} r - 行偏移
  * @param {number} phase - 相位
  * @param {number[]} thresh - 三通道阈值
- * @param {Int8Array} tpl - 期望符号模板（±1，长度 P*3）
+ * @param {Int8Array} tpl - 期望符号模板（±1，长度 P*3，按超像素）
+ * @param {number} ox - 块原点水平偏移
+ * @param {number} oy - 块原点垂直偏移
  * @returns {Float32Array} 损坏置信度掩码（0..1）
  */
-function computeDamageMask(px, width, height, P, r, phase, thresh, tpl) {
+function computeDamageMask(px, width, height, P, r, phase, thresh, tpl, ox, oy) {
 	const total = width * height
 	const conf = new Float32Array(total)
 	for (let p = 0; p < total; p++) {
@@ -562,7 +684,10 @@ function computeDamageMask(px, width, height, P, r, phase, thresh, tpl) {
 		// 彩色内容无法判定，跳过（其饱和度远超 CHROMA_THRESH）
 		if (Math.max(R, G, B) - Math.min(R, G, B) > CHROMA_THRESH) continue
 		const y = (p / width) | 0, x = p % width
-		const base = ((y * r + x + phase) % P) * 3
+		// 映射到超像素坐标（块内所有像素共享同一模板符号）
+		const sx = ((x - ox) / BLOCK) | 0, sy = ((y - oy) / BLOCK) | 0
+		if (sx < 0 || sy < 0) continue
+		const base = ((sy * r + sx + phase) % P) * 3
 		let sum = 0
 		for (let c = 0; c < 3; c++) {
 			const a = tpl[base + c] * (px[off + c] - thresh[c])
@@ -588,14 +713,14 @@ export async function decodeWatermarkDetail(input) {
 		if (total < 30) return { text: '', width, height, data, mask: null }
 		const detail = await decodeDetailInternal(data, width, height)
 		if (!detail) return { text: '', width, height, data, mask: null }
-		const { P, r, phase, thresh, bits, text } = detail
+		const { P, r, phase, thresh, bits, text, ox, oy } = detail
 		// 重建「实际发射到画布上的符号模板」：bits 是解扰后的原始数据位，异或回白化掩码
 		// 即得 +Δ/−Δ 的符号（encoded 符号）。比对时用的正是这个符号。
 		const paddedBits = P * 3
 		const whiten = buildWhitenMask(paddedBits)
 		const tpl = new Int8Array(paddedBits)
 		for (let bi = 0; bi < paddedBits; bi++) tpl[bi] = bits[bi] ^ whiten[bi] ? 1 : -1
-		const mask = computeDamageMask(data, width, height, P, r, phase, thresh, tpl)
+		const mask = computeDamageMask(data, width, height, P, r, phase, thresh, tpl, ox, oy)
 		return { text, width, height, data, mask }
 	} catch {
 		return { text: '', width: 0, height: 0, data: new Uint8ClampedArray(0), mask: null }

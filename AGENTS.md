@@ -5,28 +5,37 @@
 ## 关键设计约定（务必遵守）
 
 ### 遮罩渲染
+
 - 遮罩 canvas 是盖在**页面内容之上**的顶层覆盖层，而非压在内容下面。实现：`watermark/index.mjs` 的 `ensureOverlay()` 设置高 `z-index`、`pointer-events:none` 不拦截点击。
 - 遮罩是铺满整页的**三通道**（R/G/B）近似中性层：每像素 R、G、B 各载 1 bit（容量为单通道 3 倍），在基底两侧取 base±Δ，视觉隐蔽。
 
 ### 有效信号与洗白量解耦
+
 - 画布以 CSS `opacity=OVERLAY_ALPHA` 合成：有效信号 = Δ×α，内容洗白 = |content−base|×α。`format.mjs` 的 `DELTA`（≈80）与 `index.mjs` 的 `OVERLAY_ALPHA`（≈0.06）解耦，保持 Δ×α≈4.8 同时把黑字抬亮从 ≈61 压到 ≈12；两者须配合调整，`base` 夹取到 `[DELTA, 255−DELTA]`。
 
 ### 均值为背景亮度（无灰蒙）
+
 - `index.mjs` 采样页面背景亮度为中性基底 `base`，遮罩以 base±Δ 做净和为零的显微扰动，叠加后亮度不变、不产生灰蒙。解码端用「两主峰中点」阈值免疫通道直流偏置。
 
 ### 位流白化
-- 数据包写入前用 32 位 LFSR 掩码异或（`format.mjs` 的 `buildWhitenMask()`），保证短载荷也均匀、各通道 0/1 各半、无可见条纹；解码端用同一掩码解扰。改动协议时两端必须保持一致。
+
+- 数据包写入前用确定性伪随机掩码异或（`format.mjs` 的 `buildWhitenMask()`，按 bitIndex 哈希的 SplitMix32、固定种子），保证短载荷也均匀、各通道 0/1 各半、无可见条纹；解码端用同一掩码解扰。改动协议时两端必须保持一致。
 
 ### 设备像素与 CSS 尺寸严格一致
+
 - 遮罩 canvas 的 `width/height`（设备像素）必须等于 `style.width/height`（CSS 像素）× dpr，且取整方向一致。否则浏览器亚像素重采样会抹糊逐像素显微噪点，真实显示器（headful）截图后无法解码。headless 测试无法暴露此问题，务必用带 DPR 的真机截图验证。
 
 ### 渲染优化（平铺）
+
 - 像素周期 P=ceil(位长/3)。`index.mjs` 只算一个周期图块，用 `createPattern` 平铺整画布；随窗口/内容尺寸变化（resize + ResizeObserver）自动重绘。
 
 ### 鲁棒目标
-- 鲁棒目标是无损 PNG 截图。JPEG/WebP 有损压缩会摧毁 3 通道色度信息，不作为目标；相关改动需先讨论。
+
+- 鲁棒目标是无损 PNG 截图。块均值嵌入（`BLOCK`，默认 1 = 单像素）曾尝试提升对「有损重编码」（如 Telegram）的鲁棒性，但即使 `BLOCK=2` 也无法通过真实 Telegram 压缩，故该通道不作为目标、`BLOCK` 保持 1。
+- JPEG/WebP 的 4:2:0 色度下采样会摧毁 3 通道独立性（每像素 R/G/B 载位的正交性丢失），不作为目标；相关改动需先讨论。
 
 ## 解码：全自适应、无预切割
+
 - 遮罩像素为中性灰（饱和度≈0），彩色页面内容饱和度远大于 0。`buildValidMask()` 按饱和度分离「中性遮罩像素」与「彩色内容」，中性像素占比过低时回退全像素。
 - 判决阈值用 `channelThreshold()` 取通道直方图**两个主峰的中点**（中位数会被上下峰数量不均偏置，均值会被近中性噪声拉偏）。
 - 不做预切割（已移除 `autoCrop`），采用「两遍 + 自适应区域」，目标含截整屏混乱桌面、浏览器只占一小块、顶部非均匀工具栏等：
@@ -37,12 +46,14 @@
   - **两遍流程**：全局估 P → 圈区域 → 区域内重算阈值/行偏移并多数表决；区域失败回退到工作掩码。
 
 ### 被修改部位检测（P 图检测）
+
 - `decodeWatermarkDetail()` 在正常解码（`decodeWatermark()` 的文字路径）之外，额外返回 `{ text, width, height, data, mask }`：`mask` 为逐像素**损坏置信度**（`Float32Array`，0..1 连续，0=完好，1=明显被篡改）。用于识别图片中被 P 过的区域。
 - 原理：解码成功后重建「实际发射的符号模板」（`decode.mjs` 的 `vote()` 返回解扰后的 `bits`，再异或回白化掩码即得 ±Δ/−Δ 符号），随后 `computeDamageMask()` 把**中性像素**的实测值与模板比对：完好的中性像素每通道相对阈值 th 的带符号距离 `a = t·(v−th) ≈ +4.8`（恰好与符号方向一致），被篡改后 `a` 可为任意值。把 `a` 在 `[−SIGNAL_AMP, +SIGNAL_AMP]`（±4.8≈Δ×α）上线性平滑映射为置信度（a≥+4.8→0，a≤−4.8→1），三通道取平均得到 0..1 的连续置信度。
 - 彩色内容像素无法判定（水印被内容淹没），按饱和度跳过、置信度保持 0，因此本功能只对**中性/背景区域**的篡改可靠；修改协议或模板重建逻辑时，编解码两端必须保持符号一致。
-- 解码需要成功的相位 `phase`：`decodeWithMask()` 现返回 `{ P, r, phase, thresh, bits, text }`（文字路径改为取 `.text`）。改动协议时 `format.mjs`、`index.mjs`、`decode.mjs` 三方必须同步。
+- 解码需要成功的相位 `phase` 与块对齐 `ox,oy`：`decodeDetailInternal()` 返回 `{ P, r, phase, thresh, bits, text, ox, oy }`（文字路径改为取 `.text`；`computeDamageMask` 用 ox,oy 把原始像素映射回超像素）。`BLOCK=1` 时 ox=oy=0、即传统单像素。改动协议时 `format.mjs`、`index.mjs`、`decode.mjs` 三方必须同步。
 
 ## 测试约定
+
 - 运行：`npm test`（`node --test`，playwright-core + 本机 Chrome/Edge，可用 `CHROME_PATH` 指定）。
 - `tests/watermark.test.mjs` 覆盖：页面输入→截图→解码、空水印、遮罩无颜色偏转（平均 R≈G≈B）、深色内容不被抬亮、随机花哨 SVG 图解码（PNG）、四周加黑/白边框、整屏混乱桌面浏览器仅占一小块、顶部非均匀工具栏、局部裁剪加边框、纯色背景、**修改检测（篡改矩形平均置信度 >0.3、未篡改区 <0.1）**。JPEG/WebP 有损鲁棒性不作为断言目标。
 - 花哨图用种子化伪随机 SVG（确定性、可复现）；不透明铺满整页盖住遮罩、物理上无法解码的场景不作为目标。

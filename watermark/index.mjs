@@ -1,4 +1,4 @@
-import { MAGIC, MAGIC_BITS, packetPeriodPixels, buildWhitenMask, DELTA, flagPos } from './format.mjs'
+import { MAGIC, MAGIC_BITS, packetPeriodPixels, buildWhitenMask, DELTA, flagPos, BLOCK } from './format.mjs'
 
 // 现代浏览器压缩：优先使用内置 CompressionStream('deflate-raw')，无额外头、压缩比高；
 // 时间不敏感，取“更小体积”优先。不可用时回退为不压缩（保持兼容）。
@@ -130,24 +130,32 @@ function sampleBackgroundGray() {
  * @returns {HTMLCanvasElement} 图块 canvas
  */
 function buildTile(P, W, offset, base) {
+	const B = BLOCK
 	const STEP = 1
-	const Th = Math.max(1, P / gcd(P, W + STEP))
+	const Ws = Math.floor(W / B) // 超像素宽度
+	const Th = Math.max(1, P / gcd(P, Ws + STEP))
 	const tile = document.createElement('canvas')
-	tile.width = P
-	tile.height = Th
+	tile.width = P * B
+	tile.height = Th * B
 	const tctx = tile.getContext('2d', { willReadFrequently: true })
-	const img = tctx.createImageData(P, Th)
+	const img = tctx.createImageData(P * B, Th * B)
 	const d = img.data
-	for (let ty = 0; ty < Th; ty++) {
-		const rowShift = (ty * (W + STEP)) % P
-		for (let tx = 0; tx < P; tx++) {
-			const bitIndex = (rowShift + tx) % P // 该像素起始位
+	for (let sy = 0; sy < Th; sy++) {
+		const rowShift = (sy * (Ws + STEP)) % P // 该超像素行起始位
+		for (let sx = 0; sx < P; sx++) {
+			const bitIndex = (rowShift + sx) % P // 该超像素起始位
 			const bi = bitIndex * 3
-			const idx = (ty * P + tx) * 4
-			d[idx] = base + offset[bi]
-			d[idx + 1] = base + offset[bi + 1]
-			d[idx + 2] = base + offset[bi + 2]
-			d[idx + 3] = 255
+			const R = base + offset[bi]
+			const G = base + offset[bi + 1]
+			const Bl = base + offset[bi + 2]
+			for (let dy = 0; dy < B; dy++)
+				for (let dx = 0; dx < B; dx++) {
+					const idx = ((sy * B + dy) * (P * B) + (sx * B + dx)) * 4
+					d[idx] = R
+					d[idx + 1] = G
+					d[idx + 2] = Bl
+					d[idx + 3] = 255
+				}
 		}
 	}
 	tctx.putImageData(img, 0, 0)
